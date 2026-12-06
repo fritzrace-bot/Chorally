@@ -1,0 +1,6 @@
+{
+  "name": "Chorally",
+  "description": "Real-time synced choir and congregation Mass lyrics platform with director setlist push and offline-first performance stability.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
