@@ -76,12 +76,26 @@ export interface AuthUserSummary {
   emailVerified: boolean;
 }
 
-export type PresenceServerEvent = {
-  type: 'presence:updated';
-  payload: {
-    participants: ConnectedParticipant[];
-  };
-};
+export type PresenceServerEvent =
+  | {
+      type: 'presence:updated';
+      payload: {
+        participants: ConnectedParticipant[];
+      };
+    }
+  | {
+      type: 'stage:nudge';
+      payload: {
+        roomCode: string;
+        seq: number;
+      };
+    }
+  | {
+      type: 'presence:pong';
+      payload: {
+        ts: number;
+      };
+    };
 
 export type PresenceClientEvent =
   | {
@@ -98,5 +112,18 @@ export type PresenceClientEvent =
       payload: {
         name: string;
         role: ClientRole;
+      };
+    }
+  | {
+      type: 'stage:nudge';
+      payload: {
+        roomCode: string;
+        seq: number;
+      };
+    }
+  | {
+      type: 'presence:ping';
+      payload: {
+        ts: number;
       };
     };

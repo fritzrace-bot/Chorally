@@ -40,6 +40,7 @@ function sanitizeText(value: unknown, maxLen: number): string {
 }
 
 const roomClients = new Map<string, Set<PresenceClient>>();
+const roomLastNudgeSeq = new Map<string, number>();
 
 function getParticipants(roomCode: string): ConnectedParticipant[] {
   const clients = roomClients.get(roomCode);
@@ -73,6 +74,21 @@ function broadcastPresence(roomCode: string): void {
   }
 }
 
+function broadcastStageNudge(roomCode: string, seq: number, senderWs?: WebSocket): void {
+  const clients = roomClients.get(roomCode);
+  if (!clients) return;
+  const event: PresenceServerEvent = {
+    type: 'stage:nudge',
+    payload: { roomCode, seq },
+  };
+  const payload = JSON.stringify(event);
+  for (const client of clients) {
+    if (client.ws !== senderWs && client.ws.readyState === WebSocket.OPEN) {
+      client.ws.send(payload);
+    }
+  }
+}
+
 function removeClient(meta: PresenceClient): void {
   const set = roomClients.get(meta.roomCode);
   if (!set) return;
@@ -98,14 +114,51 @@ async function startServer(): Promise<void> {
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
 
+  const socketAlive = new WeakMap<WebSocket, boolean>();
+  const heartbeatTimer = setInterval(() => {
+    for (const client of wss.clients) {
+      if (socketAlive.get(client) === false) {
+        client.terminate();
+        continue;
+      }
+      socketAlive.set(client, false);
+      try {
+        client.ping();
+      } catch {
+        client.terminate();
+      }
+    }
+  }, 25000);
+
+  wss.on('close', () => {
+    clearInterval(heartbeatTimer);
+  });
+
   wss.on('connection', (ws) => {
     let meta: PresenceClient | null = null;
+    socketAlive.set(ws, true);
+
+    ws.on('pong', () => {
+      socketAlive.set(ws, true);
+    });
 
     ws.on('message', (raw) => {
+      socketAlive.set(ws, true);
       let event: PresenceClientEvent;
       try {
         event = JSON.parse(raw.toString()) as PresenceClientEvent;
       } catch {
+        return;
+      }
+
+      if (event.type === 'presence:ping') {
+        if (ws.readyState === WebSocket.OPEN) {
+          const pong: PresenceServerEvent = {
+            type: 'presence:pong',
+            payload: { ts: typeof event.payload?.ts === 'number' ? event.payload.ts : Date.now() },
+          };
+          ws.send(JSON.stringify(pong));
+        }
         return;
       }
 
@@ -135,6 +188,15 @@ async function startServer(): Promise<void> {
         }
         set.add(meta);
         broadcastPresence(roomCode);
+
+        const lastSeq = roomLastNudgeSeq.get(roomCode);
+        if (lastSeq && ws.readyState === WebSocket.OPEN) {
+          const nudge: PresenceServerEvent = {
+            type: 'stage:nudge',
+            payload: { roomCode, seq: lastSeq },
+          };
+          ws.send(JSON.stringify(nudge));
+        }
         return;
       }
 
@@ -142,6 +204,18 @@ async function startServer(): Promise<void> {
         meta.name = sanitizeText(event.payload.name, 40) || meta.name;
         meta.role = event.payload.role === 'director' ? 'director' : 'member';
         broadcastPresence(meta.roomCode);
+        return;
+      }
+
+      if (event.type === 'stage:nudge' && meta && meta.role === 'director') {
+        const seq =
+          typeof event.payload?.seq === 'number' && Number.isFinite(event.payload.seq)
+            ? event.payload.seq
+            : Date.now();
+        const prev = roomLastNudgeSeq.get(meta.roomCode) || 0;
+        const nextSeq = Math.max(prev, seq);
+        roomLastNudgeSeq.set(meta.roomCode, nextSeq);
+        broadcastStageNudge(meta.roomCode, nextSeq, ws);
       }
     });
 

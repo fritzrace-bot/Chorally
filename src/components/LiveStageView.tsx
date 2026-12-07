@@ -118,18 +118,39 @@ export const LiveStageView: React.FC<LiveStageViewProps> = ({
     }
   }, [roomState.liveSongId, lastSyncEventId, isDirector]);
 
-  // Smooth scroll active stanza into view on live update
+  const clampedLiveStanzaIndex = Math.max(
+    0,
+    Math.min(Math.max(0, liveSong.stanzas.length - 1), roomState.liveStanzaIndex)
+  );
+
+  // Smooth scroll active stanza into view on live update & when waking from mobile screen lock
   useEffect(() => {
     if (!isViewingLiveSong) return;
-    const target = stanzaRefs.current[roomState.liveStanzaIndex];
-    if (target) {
-      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    const scrollToActiveStanza = (instant = false) => {
+      if (document.visibilityState === 'hidden') return;
+      const target = stanzaRefs.current[clampedLiveStanzaIndex];
+      if (!target) return;
+      const reduced = instant || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       target.scrollIntoView({
         behavior: reduced ? 'auto' : 'smooth',
         block: 'center',
       });
-    }
-  }, [roomState.liveStanzaIndex, roomState.liveSongId, isViewingLiveSong]);
+    };
+
+    scrollToActiveStanza(false);
+
+    const handleVisible = () => {
+      if (document.visibilityState === 'visible') {
+        window.requestAnimationFrame(() => scrollToActiveStanza(false));
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisible);
+    };
+  }, [clampedLiveStanzaIndex, roomState.liveSongId, lastSyncEventId, isViewingLiveSong]);
 
   // Keyboard navigation for Directors (ArrowUp / ArrowDown / Space for stanzas, [ / ] for hymns)
   useEffect(() => {
@@ -572,7 +593,7 @@ export const LiveStageView: React.FC<LiveStageViewProps> = ({
           {/* Stanza-by-Stanza Lyrics */}
           <div className="mt-6 space-y-5">
             {displayedSong.stanzas.map((stanza, index) => {
-              const isActiveStanza = isViewingLiveSong && index === roomState.liveStanzaIndex;
+              const isActiveStanza = isViewingLiveSong && index === clampedLiveStanzaIndex;
               return (
                 <div
                   key={stanza.id}

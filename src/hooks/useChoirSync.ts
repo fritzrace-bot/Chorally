@@ -3,8 +3,11 @@ import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import {
   collection,
   deleteDoc,
+  disableNetwork,
   doc,
+  enableNetwork,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   onSnapshot,
@@ -106,6 +109,13 @@ function timestampToIso(ts: unknown): string {
     return (ts as Timestamp).toDate().toISOString();
   }
   return new Date().toISOString();
+}
+
+function timestampToMillis(ts: unknown): number {
+  if (ts && typeof ts === 'object' && 'toMillis' in ts && typeof (ts as Timestamp).toMillis === 'function') {
+    return (ts as Timestamp).toMillis();
+  }
+  return 0;
 }
 
 function createFallbackRoomState(roomCode: string): RoomState {
@@ -278,6 +288,8 @@ export function useChoirSync() {
   const [directorGrant, setDirectorGrant] = useState<FirestoreDirectorDoc | null>(null);
   const [directorGrantLoaded, setDirectorGrantLoaded] = useState(false);
 
+  const [listenerEpoch, setListenerEpoch] = useState(0);
+
   const songOverridesRef = useRef<Map<string, FirestoreSongDoc>>(new Map());
   const setlistOverridesRef = useRef<Map<string, FirestoreSetlistDoc>>(new Map());
   const roomStateRef = useRef<RoomState>(roomState);
@@ -287,6 +299,94 @@ export function useChoirSync() {
   identityRef.current = identity;
 
   const presenceWsRef = useRef<WebSocket | null>(null);
+  const reconnectWsRef = useRef<(() => void) | null>(null);
+  const pongTimeoutRef = useRef<number | null>(null);
+  const nudgeFallbackTimerRef = useRef<number | null>(null);
+  const lastServerUpdatedAtMsRef = useRef<number>(0);
+  const lastServerSnapAtRef = useRef<number>(0);
+  const lastForcedServerReadAtRef = useRef<number>(0);
+  const hiddenAtRef = useRef<number | null>(null);
+  const isResettingNetworkRef = useRef<boolean>(false);
+  const prevRoomCodeRef = useRef<string>(identity.roomCode);
+
+  const clearNudgeFallbackTimer = useCallback(() => {
+    if (nudgeFallbackTimerRef.current !== null) {
+      window.clearTimeout(nudgeFallbackTimerRef.current);
+      nudgeFallbackTimerRef.current = null;
+    }
+  }, []);
+
+  const applyRoomDoc = useCallback(
+    (roomCode: string, data: FirestoreRoomDoc, fromCache: boolean) => {
+      if (identityRef.current.roomCode !== roomCode) return;
+
+      const updatedAtMs = timestampToMillis(data.updatedAt);
+
+      if (!fromCache) {
+        clearNudgeFallbackTimer();
+        lastServerSnapAtRef.current = Date.now();
+        if (updatedAtMs > 0 && updatedAtMs < lastServerUpdatedAtMsRef.current) {
+          return;
+        }
+        if (updatedAtMs > lastServerUpdatedAtMsRef.current) {
+          lastServerUpdatedAtMsRef.current = updatedAtMs;
+        }
+      } else if (
+        lastServerUpdatedAtMsRef.current > 0 &&
+        (updatedAtMs === 0 || updatedAtMs <= lastServerUpdatedAtMsRef.current)
+      ) {
+        // Never allow stale IndexedDB cache to roll back fresher verified server state
+        return;
+      }
+
+      setRoomState((prev) => ({
+        ...prev,
+        roomCode,
+        roomExists: true,
+        ownerUid: data.ownerUid || null,
+        activeSetlistId: data.activeSetlistId || prev.activeSetlistId,
+        liveSongId: data.liveSongId || prev.liveSongId,
+        liveStanzaIndex: typeof data.liveStanzaIndex === 'number' ? data.liveStanzaIndex : 0,
+        liveCue: data.liveCueText
+          ? {
+              id: data.liveCueId || 'cue',
+              text: data.liveCueText,
+              issuedAt: timestampToIso(data.updatedAt),
+            }
+          : null,
+        hasDirectorPin: Boolean(data.hasDirectorPin),
+        pinVersion: typeof data.pinVersion === 'number' ? data.pinVersion : 0,
+        updatedAt: timestampToIso(data.updatedAt),
+      }));
+      setLastSyncEventId((n) => n + 1);
+    },
+    [clearNudgeFallbackTimer]
+  );
+
+  const syncRoomFromServer = useCallback(
+    async (forceImmediate = false): Promise<boolean> => {
+      if (!navigator.onLine) return false;
+      const now = Date.now();
+      if (!forceImmediate && now - lastForcedServerReadAtRef.current < 1000) {
+        return false;
+      }
+      lastForcedServerReadAtRef.current = now;
+
+      const roomCode = identityRef.current.roomCode;
+      try {
+        const snap = await getDocFromServer(doc(db, 'rooms', roomCode));
+        if (identityRef.current.roomCode !== roomCode) return false;
+        setSyncStatus('connected');
+        if (snap.exists()) {
+          applyRoomDoc(roomCode, snap.data() as FirestoreRoomDoc, false);
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [applyRoomDoc]
+  );
 
   // Listen to Firebase Authentication state
   useEffect(() => {
@@ -368,16 +468,41 @@ export function useChoirSync() {
   // Subscribe to Firestore Room, Songs, and Setlists (works for both congregation and directors!)
   useEffect(() => {
     const roomCode = identity.roomCode;
-    songOverridesRef.current = new Map();
-    setlistOverridesRef.current = new Map();
+    const isRoomSwitch = prevRoomCodeRef.current !== roomCode;
+    prevRoomCodeRef.current = roomCode;
+
+    if (isRoomSwitch) {
+      lastServerUpdatedAtMsRef.current = 0;
+      lastServerSnapAtRef.current = 0;
+      songOverridesRef.current = new Map();
+      setlistOverridesRef.current = new Map();
+    }
 
     const roomPath = `rooms/${roomCode}`;
     const roomRef = doc(db, 'rooms', roomCode);
+    let receivedServerSnapForEffect = false;
+    let initialServerFallbackTimer: number | null = null;
+
+    if (isOnline) {
+      initialServerFallbackTimer = window.setTimeout(() => {
+        if (!receivedServerSnapForEffect && navigator.onLine) {
+          void syncRoomFromServer(false);
+        }
+      }, 900);
+    }
 
     const unsubRoom = onSnapshot(
       roomRef,
       { includeMetadataChanges: true },
       (snap) => {
+        if (!snap.metadata.fromCache) {
+          receivedServerSnapForEffect = true;
+          if (initialServerFallbackTimer !== null) {
+            window.clearTimeout(initialServerFallbackTimer);
+            initialServerFallbackTimer = null;
+          }
+        }
+
         if (!isOnline) {
           setSyncStatus('offline');
         } else {
@@ -385,28 +510,8 @@ export function useChoirSync() {
         }
 
         if (snap.exists()) {
-          const data = snap.data() as FirestoreRoomDoc;
-          setRoomState((prev) => ({
-            ...prev,
-            roomCode,
-            roomExists: true,
-            ownerUid: data.ownerUid || null,
-            activeSetlistId: data.activeSetlistId || prev.activeSetlistId,
-            liveSongId: data.liveSongId || prev.liveSongId,
-            liveStanzaIndex: typeof data.liveStanzaIndex === 'number' ? data.liveStanzaIndex : 0,
-            liveCue: data.liveCueText
-              ? {
-                  id: data.liveCueId || 'cue',
-                  text: data.liveCueText,
-                  issuedAt: timestampToIso(data.updatedAt),
-                }
-              : null,
-            hasDirectorPin: Boolean(data.hasDirectorPin),
-            pinVersion: typeof data.pinVersion === 'number' ? data.pinVersion : 0,
-            updatedAt: timestampToIso(data.updatedAt),
-          }));
-          setLastSyncEventId((n) => n + 1);
-        } else {
+          applyRoomDoc(roomCode, snap.data() as FirestoreRoomDoc, snap.metadata.fromCache);
+        } else if (!snap.metadata.fromCache) {
           setRoomState((prev) => ({
             ...prev,
             roomCode,
@@ -476,11 +581,14 @@ export function useChoirSync() {
     );
 
     return () => {
+      if (initialServerFallbackTimer !== null) {
+        window.clearTimeout(initialServerFallbackTimer);
+      }
       unsubRoom();
       unsubSongs();
       unsubSetlists();
     };
-  }, [identity.roomCode, isOnline]);
+  }, [identity.roomCode, isOnline, listenerEpoch, applyRoomDoc, syncRoomFromServer]);
 
   // Subscribe to this signed-in user's persistent Director Grant doc for the current room
   useEffect(() => {
@@ -508,10 +616,11 @@ export function useChoirSync() {
     return unsub;
   }, [authReady, authUser, identity.roomCode]);
 
-  // Lightweight WebSocket Presence (ephemeral online participants only)
+  // Lightweight WebSocket Presence & Zero-Trust Live Stage Nudge
   useEffect(() => {
     if (!isOnline) {
       setSyncStatus('offline');
+      reconnectWsRef.current = null;
       if (presenceWsRef.current) {
         presenceWsRef.current.close();
         presenceWsRef.current = null;
@@ -525,6 +634,10 @@ export function useChoirSync() {
 
     const connect = () => {
       if (disposed) return;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${protocol}//${window.location.host}/ws`;
       try {
@@ -553,11 +666,36 @@ export function useChoirSync() {
         ws.onmessage = (msg) => {
           try {
             const event = JSON.parse(String(msg.data)) as PresenceServerEvent;
+            if (event.type === 'presence:pong') {
+              if (pongTimeoutRef.current !== null) {
+                window.clearTimeout(pongTimeoutRef.current);
+                pongTimeoutRef.current = null;
+              }
+              return;
+            }
             if (event.type === 'presence:updated') {
               setRoomState((prev) => ({
                 ...prev,
                 participants: event.payload.participants as ConnectedParticipant[],
               }));
+              return;
+            }
+            if (event.type === 'stage:nudge') {
+              if (
+                event.payload.roomCode !== identityRef.current.roomCode ||
+                identityRef.current.role === 'director'
+              ) {
+                return;
+              }
+              // If Firestore onSnapshot just delivered a fresh server update, skip extra read
+              if (Date.now() - lastServerSnapAtRef.current < 250) {
+                return;
+              }
+              clearNudgeFallbackTimer();
+              nudgeFallbackTimerRef.current = window.setTimeout(() => {
+                nudgeFallbackTimerRef.current = null;
+                void syncRoomFromServer(false);
+              }, 350);
             }
           } catch {
             // ignore malformed presence
@@ -566,8 +704,10 @@ export function useChoirSync() {
 
         ws.onclose = () => {
           if (disposed) return;
-          presenceWsRef.current = null;
-          const delay = Math.min(10000, 1500 * Math.pow(1.6, retries));
+          if (presenceWsRef.current === ws) {
+            presenceWsRef.current = null;
+          }
+          const delay = Math.min(10000, 1200 * Math.pow(1.6, retries));
           retries += 1;
           retryTimer = window.setTimeout(connect, delay);
         };
@@ -580,17 +720,128 @@ export function useChoirSync() {
       }
     };
 
+    reconnectWsRef.current = () => {
+      if (disposed) return;
+      retries = 0;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      if (presenceWsRef.current) {
+        try {
+          presenceWsRef.current.close();
+        } catch {
+          // ignore
+        }
+        presenceWsRef.current = null;
+      }
+      connect();
+    };
+
     connect();
 
     return () => {
       disposed = true;
-      if (retryTimer) clearTimeout(retryTimer);
+      reconnectWsRef.current = null;
+      clearNudgeFallbackTimer();
+      if (pongTimeoutRef.current !== null) {
+        window.clearTimeout(pongTimeoutRef.current);
+        pongTimeoutRef.current = null;
+      }
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
       if (presenceWsRef.current) {
         presenceWsRef.current.close();
         presenceWsRef.current = null;
       }
     };
-  }, [isOnline, identity.roomCode]);
+  }, [isOnline, identity.roomCode, clearNudgeFallbackTimer, syncRoomFromServer]);
+
+  // Mobile screen-wake & foreground resume recovery (handles phone screen lock/unlock)
+  useEffect(() => {
+    const recoverOnResume = async (forceTransportReset: boolean) => {
+      if (!navigator.onLine) return;
+
+      // Verify WebSocket is genuinely alive after sleep; force-reconnect if dead or half-open
+      const ws = presenceWsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        reconnectWsRef.current?.();
+      } else {
+        try {
+          const pingMsg: PresenceClientEvent = {
+            type: 'presence:ping',
+            payload: { ts: Date.now() },
+          };
+          ws.send(JSON.stringify(pingMsg));
+          if (pongTimeoutRef.current !== null) {
+            window.clearTimeout(pongTimeoutRef.current);
+          }
+          pongTimeoutRef.current = window.setTimeout(() => {
+            pongTimeoutRef.current = null;
+            reconnectWsRef.current?.();
+          }, 2000);
+        } catch {
+          reconnectWsRef.current?.();
+        }
+      }
+
+      // For choir/congregation devices waking from screen lock, drop any zombie TCP socket
+      // and open a fresh Firestore long-polling listener before pulling latest live stanza
+      if (
+        forceTransportReset &&
+        identityRef.current.role === 'member' &&
+        !isResettingNetworkRef.current
+      ) {
+        isResettingNetworkRef.current = true;
+        setSyncStatus('reconnecting');
+        try {
+          await disableNetwork(db);
+          await enableNetwork(db);
+          setListenerEpoch((n) => n + 1);
+          await syncRoomFromServer(true);
+        } catch {
+          await syncRoomFromServer(true);
+        } finally {
+          isResettingNetworkRef.current = false;
+        }
+        return;
+      }
+
+      await syncRoomFromServer(true);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAtRef.current = Date.now();
+        return;
+      }
+      if (document.visibilityState === 'visible') {
+        const awayMs = hiddenAtRef.current ? Date.now() - hiddenAtRef.current : 0;
+        hiddenAtRef.current = null;
+        void recoverOnResume(awayMs >= 2500);
+      }
+    };
+
+    const handlePageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) {
+        hiddenAtRef.current = null;
+        void recoverOnResume(true);
+      }
+    };
+
+    const handleOnline = () => {
+      void recoverOnResume(true);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pageshow', handlePageShow);
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pageshow', handlePageShow);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [syncRoomFromServer]);
 
   const sendPresenceUpdate = useCallback((name: string, role: ClientRole) => {
     const ws = presenceWsRef.current;
@@ -598,6 +849,20 @@ export function useChoirSync() {
       const msg: PresenceClientEvent = {
         type: 'presence:update',
         payload: { name, role },
+      };
+      ws.send(JSON.stringify(msg));
+    }
+  }, []);
+
+  const sendStageNudge = useCallback(() => {
+    const ws = presenceWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      const msg: PresenceClientEvent = {
+        type: 'stage:nudge',
+        payload: {
+          roomCode: roomStateRef.current.roomCode,
+          seq: Date.now(),
+        },
       };
       ws.send(JSON.stringify(msg));
     }
@@ -918,12 +1183,13 @@ export function useChoirSync() {
             activeSetlistId: cleanSetlistId,
             updatedAt: serverTimestamp(),
           });
+          sendStageNudge();
         } catch (error) {
           handleFirestoreError(error, OperationType.UPDATE, roomPath);
         }
       })();
     },
-    [ensureRoomExists]
+    [ensureRoomExists, sendStageNudge]
   );
 
   const pushStanza = useCallback(
@@ -945,12 +1211,13 @@ export function useChoirSync() {
             liveStanzaIndex: cleanStanza,
             updatedAt: serverTimestamp(),
           });
+          sendStageNudge();
         } catch (error) {
           handleFirestoreError(error, OperationType.UPDATE, roomPath);
         }
       })();
     },
-    [ensureRoomExists]
+    [ensureRoomExists, sendStageNudge]
   );
 
   const pushCue = useCallback(
@@ -977,12 +1244,13 @@ export function useChoirSync() {
             liveCueId: cueId,
             updatedAt: serverTimestamp(),
           });
+          sendStageNudge();
         } catch (error) {
           handleFirestoreError(error, OperationType.UPDATE, roomPath);
         }
       })();
     },
-    [ensureRoomExists]
+    [ensureRoomExists, sendStageNudge]
   );
 
   const setActiveSetlist = useCallback(
@@ -1019,12 +1287,13 @@ export function useChoirSync() {
             liveStanzaIndex: nextStanza,
             updatedAt: serverTimestamp(),
           });
+          sendStageNudge();
         } catch (error) {
           handleFirestoreError(error, OperationType.UPDATE, roomPath);
         }
       })();
     },
-    [ensureRoomExists]
+    [ensureRoomExists, sendStageNudge]
   );
 
   const saveSetlist = useCallback(
@@ -1243,7 +1512,10 @@ export function useChoirSync() {
     if (!navigator.onLine) return false;
     const roomCode = roomStateRef.current.roomCode;
     try {
-      await getDoc(doc(db, 'rooms', roomCode));
+      const roomSnap = await getDocFromServer(doc(db, 'rooms', roomCode));
+      if (roomSnap.exists()) {
+        applyRoomDoc(roomCode, roomSnap.data() as FirestoreRoomDoc, false);
+      }
       await getDocs(
         query(
           collection(db, 'rooms', roomCode, 'songs'),
@@ -1264,7 +1536,7 @@ export function useChoirSync() {
     } catch {
       return false;
     }
-  }, []);
+  }, [applyRoomDoc]);
 
   return {
     identity,
