@@ -1,0 +1,359 @@
+{
+  "entities": {
+    "Room": {
+      "title": "Sanctuary Room",
+      "description": "Publicly readable live liturgy state for a choir/congregation room. Contains no PII or PIN secrets.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9-]+$",
+          "description": "Normalized room code matching the document ID."
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the verified user who initialized the room. Immutable after creation."
+        },
+        "activeSetlistId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Currently active Mass setlist identifier."
+        },
+        "liveSongId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Currently pushed hymn identifier."
+        },
+        "liveStanzaIndex": {
+          "type": "integer",
+          "description": "Zero-based index of the stanza currently highlighted on synced devices (0..200)."
+        },
+        "liveCueText": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 140,
+          "description": "Optional live conductor cue displayed on synced devices (empty string when cleared)."
+        },
+        "liveCueId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80,
+          "description": "Unique ID of the current conductor cue."
+        },
+        "hasDirectorPin": {
+          "type": "boolean",
+          "description": "Whether this room requires a verified Director PIN to push live updates."
+        },
+        "pinVersion": {
+          "type": "integer",
+          "description": "Monotonically increasing PIN version; incrementing revokes prior director grants."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the room was initialized. Immutable."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last update."
+        }
+      },
+      "required": [
+        "roomCode",
+        "ownerUid",
+        "activeSetlistId",
+        "liveSongId",
+        "liveStanzaIndex",
+        "liveCueText",
+        "liveCueId",
+        "hasDirectorPin",
+        "pinVersion",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomPinSecret": {
+      "title": "Room Director PIN Secret",
+      "description": "Write-only secret document holding the salted SHA-256 hash of the room Director PIN. Never readable by clients.",
+      "type": "object",
+      "properties": {
+        "pinHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "Salted SHA-256 hex digest of the Director PIN."
+        },
+        "previousPinProof": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "description": "Optional SHA-256 digest of the previous PIN when rotating."
+        },
+        "pinVersion": {
+          "type": "integer",
+          "description": "Matches Room.pinVersion."
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the director who set or rotated the PIN."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of PIN update."
+        }
+      },
+      "required": [
+        "pinHash",
+        "pinVersion",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "RoomDirector": {
+      "title": "Verified Room Director",
+      "description": "Persistent authorization grant proving a signed-in user verified the room Director PIN for the active pinVersion.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Director display name."
+        },
+        "pinVersion": {
+          "type": "integer",
+          "description": "PIN version verified by this director."
+        },
+        "pinProof": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "description": "Salted SHA-256 digest checked by security rules against secrets/pin."
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when director access was granted."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "pinVersion",
+        "pinProof",
+        "grantedAt"
+      ]
+    },
+    "RoomSong": {
+      "title": "Room Hymn",
+      "description": "Custom or edited hymn stored in a room's hymnal subcollection.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Song identifier matching document ID."
+        },
+        "roomCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9-]+$",
+          "description": "Parent room code."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Hymn title."
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Entrance",
+            "Mass Parts",
+            "Offertory",
+            "Communion",
+            "Recessional"
+          ],
+          "description": "Liturgical category."
+        },
+        "pdfPage": {
+          "type": "integer",
+          "description": "Optional page reference in the Mass booklet (0 if none)."
+        },
+        "keySignature": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32,
+          "description": "Musical key signature."
+        },
+        "tempoNote": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80,
+          "description": "Tempo or mood indication."
+        },
+        "stanzas": {
+          "type": "array",
+          "description": "Ordered stanza objects (max 30)."
+        },
+        "deleted": {
+          "type": "boolean",
+          "description": "Tombstone flag when a default hymn is removed from this room."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last modification."
+        }
+      },
+      "required": [
+        "id",
+        "roomCode",
+        "title",
+        "category",
+        "pdfPage",
+        "keySignature",
+        "tempoNote",
+        "stanzas",
+        "deleted",
+        "updatedAt"
+      ]
+    },
+    "RoomSetlist": {
+      "title": "Room Mass Setlist",
+      "description": "Custom or edited liturgical setlist stored in a room's setlists subcollection.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Setlist identifier matching document ID."
+        },
+        "roomCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9-]+$",
+          "description": "Parent room code."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Setlist title."
+        },
+        "occasion": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 100,
+          "description": "Mass schedule or liturgical occasion."
+        },
+        "items": {
+          "type": "array",
+          "description": "Ordered liturgical song entries (max 40)."
+        },
+        "deleted": {
+          "type": "boolean",
+          "description": "Tombstone flag when a default setlist is removed from this room."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last modification."
+        }
+      },
+      "required": [
+        "id",
+        "roomCode",
+        "name",
+        "occasion",
+        "items",
+        "deleted",
+        "updatedAt"
+      ]
+    },
+    "AdminRecord": {
+      "title": "App Admin Record",
+      "description": "Read-only admin grant document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": [
+            "admin"
+          ],
+          "description": "Admin role marker."
+        }
+      },
+      "required": [
+        "role"
+      ]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomCode}": {
+      "schema": {
+        "$ref": "#/entities/Room"
+      },
+      "description": "Live liturgy sync state and PIN metadata for a sanctuary room."
+    },
+    "/rooms/{roomCode}/secrets/{secretId}": {
+      "schema": {
+        "$ref": "#/entities/RoomPinSecret"
+      },
+      "description": "Private, client-unreadable Director PIN hash (secretId == 'pin')."
+    },
+    "/rooms/{roomCode}/directors/{uid}": {
+      "schema": {
+        "$ref": "#/entities/RoomDirector"
+      },
+      "description": "Verified director authorization grants per room."
+    },
+    "/rooms/{roomCode}/songs/{songId}": {
+      "schema": {
+        "$ref": "#/entities/RoomSong"
+      },
+      "description": "Custom or edited hymns for a sanctuary room."
+    },
+    "/rooms/{roomCode}/setlists/{setlistId}": {
+      "schema": {
+        "$ref": "#/entities/RoomSetlist"
+      },
+      "description": "Custom or edited Mass setlists for a sanctuary room."
+    },
+    "/admins/{uid}": {
+      "schema": {
+        "$ref": "#/entities/AdminRecord"
+      },
+      "description": "Application administrator registry."
+    }
+  }
+}

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { BookOpen, ListMusic, Lock, Radio, Users, WifiOff, X } from 'lucide-react';
+import { BookOpen, ListMusic, Lock, LogIn, Radio, Users, WifiOff, X } from 'lucide-react';
 import { HymnalView } from './components/HymnalView';
 import { LiveStageView } from './components/LiveStageView';
 import { SessionView } from './components/SessionView';
@@ -23,9 +23,10 @@ export default function App() {
     }
   });
 
-  const [pinModalOpen, setPinModalOpen] = useState(false);
+  const [directorModalOpen, setDirectorModalOpen] = useState(false);
   const [pinEntry, setPinEntry] = useState('');
-  const [pinError, setPinError] = useState<string | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
   const [verifyingPin, setVerifyingPin] = useState(false);
 
   const {
@@ -35,6 +36,12 @@ export default function App() {
     isOnline,
     lastCachedAt,
     lastSyncEventId,
+    authUser,
+    isAuthorizedDirector,
+    isRoomOwnerOrAdmin,
+    signInDirector,
+    signOutDirector,
+    lockThisDevice,
     updateProfile,
     switchRoom,
     pushLiveSong,
@@ -46,7 +53,7 @@ export default function App() {
     saveSong,
     deleteSong,
     refreshOfflineCache,
-    verifyDirectorPin,
+    unlockDirectorWithPin,
     configureDirectorPin,
   } = useChoirSync();
 
@@ -66,32 +73,57 @@ export default function App() {
     }
   }, [darkMode]);
 
+  // Auto-enter director mode if user just signed in inside the modal and no PIN is needed
+  useEffect(() => {
+    if (directorModalOpen && authUser && isAuthorizedDirector) {
+      setDirectorModalOpen(false);
+      setModalError(null);
+      setPinEntry('');
+      updateProfile({ role: 'director' });
+    }
+  }, [directorModalOpen, authUser, isAuthorizedDirector, updateProfile]);
+
   const handleRequestDirectorMode = () => {
     if (identity.role === 'director') {
       updateProfile({ role: 'member' });
       return;
     }
-    if (roomState.hasDirectorPin && isOnline) {
-      setPinEntry('');
-      setPinError(null);
-      setPinModalOpen(true);
+
+    if (authUser && isAuthorizedDirector) {
+      updateProfile({ role: 'director' });
       return;
     }
-    updateProfile({ role: 'director' });
+
+    setPinEntry('');
+    setModalError(null);
+    setDirectorModalOpen(true);
+  };
+
+  const handleGoogleSignIn = async () => {
+    setSigningIn(true);
+    setModalError(null);
+    const result = await signInDirector();
+    setSigningIn(false);
+    if (!result.ok && result.error) {
+      setModalError(result.error);
+    }
   };
 
   const handleVerifyPinSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isOnline) {
+      setModalError('Offline — connect to the sanctuary network to verify the Director PIN.');
+      return;
+    }
     setVerifyingPin(true);
-    setPinError(null);
-    const ok = await verifyDirectorPin(pinEntry);
+    setModalError(null);
+    const result = await unlockDirectorWithPin(pinEntry);
     setVerifyingPin(false);
-    if (ok) {
-      setPinModalOpen(false);
+    if (result.ok) {
+      setDirectorModalOpen(false);
       setPinEntry('');
-      updateProfile({ role: 'director' });
     } else {
-      setPinError('Incorrect Director PIN. Please try again.');
+      setModalError(result.error || 'Incorrect Director PIN. Please try again.');
     }
   };
 
@@ -122,7 +154,12 @@ export default function App() {
     setActiveTab('live');
   };
 
-  const navItems: Array<{ id: ActiveTab; label: string; mobileLabel: string; icon: React.ReactNode }> = [
+  const navItems: Array<{
+    id: ActiveTab;
+    label: string;
+    mobileLabel: string;
+    icon: React.ReactNode;
+  }> = [
     {
       id: 'live',
       label: 'Live Hymn',
@@ -268,6 +305,9 @@ export default function App() {
           <SessionView
             roomState={roomState}
             identity={identity}
+            authUser={authUser}
+            isAuthorizedDirector={isAuthorizedDirector}
+            isRoomOwnerOrAdmin={isRoomOwnerOrAdmin}
             syncStatus={syncStatus}
             lastCachedAt={lastCachedAt}
             wakeLockSupported={wakeLock.isSupported}
@@ -275,6 +315,9 @@ export default function App() {
             onToggleWakeLock={() => void wakeLock.toggle()}
             onUpdateProfile={updateProfile}
             onRequestDirectorMode={handleRequestDirectorMode}
+            onSignInDirector={signInDirector}
+            onSignOutDirector={signOutDirector}
+            onLockThisDevice={lockThisDevice}
             onSwitchRoom={switchRoom}
             onRefreshOfflineCache={refreshOfflineCache}
             onConfigurePin={configureDirectorPin}
@@ -282,7 +325,7 @@ export default function App() {
         )}
       </main>
 
-      {/* Mobile Bottom Tab Bar (<= 56px height to stay well within 15% sticky cap) */}
+      {/* Mobile Bottom Tab Bar */}
       <nav
         aria-label="Mobile navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-[#E4DDD1] dark:border-[#2C2825] bg-[#FAF8F4]/95 dark:bg-[#121110]/95 backdrop-blur-md pb-safe"
@@ -309,74 +352,126 @@ export default function App() {
         </div>
       </nav>
 
-      {/* Director PIN Entry Modal */}
-      {pinModalOpen && (
+      {/* Director Sign-In & Persistent PIN Unlock Modal */}
+      {directorModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
           role="dialog"
           aria-modal="true"
-          aria-labelledby="director-pin-title"
+          aria-labelledby="director-access-title"
         >
-          <form
-            onSubmit={handleVerifyPinSubmit}
-            className="w-full max-w-sm rounded-2xl border border-[#E4DDD1] dark:border-[#2C2825] bg-[#FAF8F4] dark:bg-[#181614] p-6 shadow-xl"
-          >
+          <div className="w-full max-w-sm rounded-2xl border border-[#E4DDD1] dark:border-[#2C2825] bg-[#FAF8F4] dark:bg-[#181614] p-6 shadow-xl">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2">
                 <Lock className="w-4 h-4 text-[#7F1D1D] dark:text-[#D4A259]" />
                 <h2
-                  id="director-pin-title"
+                  id="director-access-title"
                   className="font-serif text-xl font-medium text-[#1C1917] dark:text-[#F5F1E8]"
                 >
-                  Enter Director PIN
+                  {!authUser ? 'Director Sign-In' : 'Enter Director PIN'}
                 </h2>
               </div>
               <button
                 type="button"
-                onClick={() => setPinModalOpen(false)}
-                aria-label="Cancel PIN entry"
+                onClick={() => setDirectorModalOpen(false)}
+                aria-label="Cancel director access"
                 className="min-h-[40px] min-w-[40px] -mt-1 -mr-1 flex items-center justify-center text-[#6B6359]"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <p className="mt-2 text-xs text-[#6B6359] dark:text-[#A39A8E]">
-              Room <span className="font-mono">{roomState.roomCode}</span> requires a PIN to push
-              live lyrics and edit setlists.
-            </p>
+            {!authUser ? (
+              <div className="mt-3 space-y-4">
+                <p className="text-xs leading-relaxed text-[#6B6359] dark:text-[#A39A8E]">
+                  Sign in with Google to lead room{' '}
+                  <span className="font-mono text-[#1C1917] dark:text-[#F5F1E8]">
+                    {roomState.roomCode}
+                  </span>
+                  . Choir members and parishioners never need to sign in to follow live lyrics.
+                </p>
 
-            <input
-              type="password"
-              autoFocus
-              required
-              value={pinEntry}
-              onChange={(e) => setPinEntry(e.target.value)}
-              placeholder="Director PIN"
-              className="mt-4 w-full min-h-[44px] rounded-lg border border-[#D8D0C2] dark:border-[#322D28] bg-[#FAF8F4] dark:bg-[#1B1917] px-3.5 text-sm text-[#1C1917] dark:text-[#F5F1E8]"
-            />
+                {modalError && (
+                  <p className="text-xs text-[#7F1D1D] dark:text-[#F87171]">{modalError}</p>
+                )}
 
-            {pinError && (
-              <p className="mt-2 text-xs text-[#7F1D1D] dark:text-[#F87171]">{pinError}</p>
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setDirectorModalOpen(false)}
+                    className="min-h-[42px] px-4 rounded-lg border border-[#D8D0C2] dark:border-[#322D28] text-sm font-medium text-[#1C1917] dark:text-[#F5F1E8] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleGoogleSignIn()}
+                    disabled={signingIn}
+                    className="min-h-[42px] px-4 rounded-lg bg-[#7F1D1D] dark:bg-[#D4A259] text-[#FAF8F4] dark:text-[#121110] text-sm font-medium inline-flex items-center gap-2 disabled:opacity-50 cursor-pointer"
+                  >
+                    <LogIn className="w-4 h-4" />
+                    {signingIn ? 'Signing in...' : 'Sign in with Google'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleVerifyPinSubmit} className="mt-3">
+                <p className="text-xs leading-relaxed text-[#6B6359] dark:text-[#A39A8E]">
+                  Room <span className="font-mono">{roomState.roomCode}</span> is protected by a
+                  persistent Director PIN. Enter it once to authorize{' '}
+                  <span className="text-[#1C1917] dark:text-[#F5F1E8]">{authUser.email}</span>.
+                </p>
+
+                <input
+                  type="password"
+                  autoFocus
+                  required
+                  value={pinEntry}
+                  onChange={(e) => setPinEntry(e.target.value)}
+                  placeholder="Director PIN"
+                  className="mt-4 w-full min-h-[44px] rounded-lg border border-[#D8D0C2] dark:border-[#322D28] bg-[#FAF8F4] dark:bg-[#1B1917] px-3.5 text-sm text-[#1C1917] dark:text-[#F5F1E8]"
+                />
+
+                {modalError && (
+                  <p className="mt-2 text-xs text-[#7F1D1D] dark:text-[#F87171]">{modalError}</p>
+                )}
+
+                {isRoomOwnerOrAdmin && (
+                  <p className="mt-3 text-[11px] text-[#6B6359] dark:text-[#A39A8E]">
+                    Forgot your PIN? As the room owner, you can reset it under{' '}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDirectorModalOpen(false);
+                        setActiveTab('session');
+                      }}
+                      className="underline text-[#7F1D1D] dark:text-[#D4A259] cursor-pointer"
+                    >
+                      Session Settings
+                    </button>
+                    .
+                  </p>
+                )}
+
+                <div className="mt-5 flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDirectorModalOpen(false)}
+                    className="min-h-[42px] px-4 rounded-lg border border-[#D8D0C2] dark:border-[#322D28] text-sm font-medium text-[#1C1917] dark:text-[#F5F1E8] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={verifyingPin}
+                    className="min-h-[42px] px-4 rounded-lg bg-[#7F1D1D] dark:bg-[#D4A259] text-[#FAF8F4] dark:text-[#121110] text-sm font-medium disabled:opacity-50 cursor-pointer"
+                  >
+                    {verifyingPin ? 'Verifying...' : 'Unlock Director'}
+                  </button>
+                </div>
+              </form>
             )}
-
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setPinModalOpen(false)}
-                className="min-h-[42px] px-4 rounded-lg border border-[#D8D0C2] dark:border-[#322D28] text-sm font-medium text-[#1C1917] dark:text-[#F5F1E8]"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={verifyingPin}
-                className="min-h-[42px] px-4 rounded-lg bg-[#7F1D1D] dark:bg-[#D4A259] text-[#FAF8F4] dark:text-[#121110] text-sm font-medium disabled:opacity-50"
-              >
-                {verifyingPin ? 'Verifying...' : 'Unlock Director'}
-              </button>
-            </div>
-          </form>
+          </div>
         </div>
       )}
     </div>

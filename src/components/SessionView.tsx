@@ -5,6 +5,8 @@ import {
   Copy,
   HardDrive,
   Lock,
+  LogIn,
+  LogOut,
   RefreshCw,
   ShieldCheck,
   SunMedium,
@@ -12,7 +14,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import type { ClientRole, RoomState } from '../types';
+import type { AuthUserSummary, ClientRole, RoomState } from '../types';
 import type { SyncStatus } from '../hooks/useChoirSync';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -24,6 +26,9 @@ interface SessionViewProps {
     role: ClientRole;
     roomCode: string;
   };
+  authUser: AuthUserSummary | null;
+  isAuthorizedDirector: boolean;
+  isRoomOwnerOrAdmin: boolean;
   syncStatus: SyncStatus;
   lastCachedAt: string;
   wakeLockSupported: boolean;
@@ -31,6 +36,9 @@ interface SessionViewProps {
   onToggleWakeLock: () => void;
   onUpdateProfile: (updates: Partial<{ name: string; role: ClientRole }>) => void;
   onRequestDirectorMode: () => void;
+  onSignInDirector: () => Promise<{ ok: boolean; error?: string }>;
+  onSignOutDirector: () => Promise<void>;
+  onLockThisDevice: () => Promise<void>;
   onSwitchRoom: (code: string) => void;
   onRefreshOfflineCache: () => Promise<boolean>;
   onConfigurePin: (
@@ -43,6 +51,9 @@ interface SessionViewProps {
 export const SessionView: React.FC<SessionViewProps> = ({
   roomState,
   identity,
+  authUser,
+  isAuthorizedDirector,
+  isRoomOwnerOrAdmin,
   syncStatus,
   lastCachedAt,
   wakeLockSupported,
@@ -50,6 +61,9 @@ export const SessionView: React.FC<SessionViewProps> = ({
   onToggleWakeLock,
   onUpdateProfile,
   onRequestDirectorMode,
+  onSignInDirector,
+  onSignOutDirector,
+  onLockThisDevice,
   onSwitchRoom,
   onRefreshOfflineCache,
   onConfigurePin,
@@ -63,7 +77,11 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
   const [newPin, setNewPin] = useState('');
   const [currentPin, setCurrentPin] = useState('');
+  const [savingPin, setSavingPin] = useState(false);
   const [pinFeedback, setPinFeedback] = useState<string | null>(null);
+
+  const canManagePin =
+    Boolean(authUser) && (isAuthorizedDirector || isRoomOwnerOrAdmin || !roomState.hasDirectorPin);
 
   const joinUrl =
     typeof window !== 'undefined'
@@ -130,32 +148,38 @@ export const SessionView: React.FC<SessionViewProps> = ({
     setSyncingCache(false);
     setCacheMessage(
       ok
-        ? `Verified offline copy: ${roomState.songs.length} hymns and ${roomState.setlists.length} setlists saved on this device.`
+        ? `Verified cloud & offline copy: ${roomState.songs.length} hymns and ${roomState.setlists.length} setlists saved on this device.`
         : 'Offline right now — your previously saved hymns and setlists remain ready to use.'
     );
   };
 
   const handlePinSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSavingPin(true);
     setPinFeedback(null);
     const err = await onConfigurePin('set', newPin, currentPin || undefined);
+    setSavingPin(false);
     if (err) {
       setPinFeedback(err);
     } else {
       setNewPin('');
       setCurrentPin('');
-      setPinFeedback('Director PIN enabled for this sanctuary room.');
+      setPinFeedback(
+        'Persistent Director PIN saved to cloud database. Other devices must enter this PIN to become Director.'
+      );
     }
   };
 
   const handlePinClear = async () => {
+    setSavingPin(true);
     setPinFeedback(null);
     const err = await onConfigurePin('clear', undefined, currentPin || undefined);
+    setSavingPin(false);
     if (err) {
       setPinFeedback(err);
     } else {
       setCurrentPin('');
-      setPinFeedback('Director PIN removed.');
+      setPinFeedback('Director PIN removed for this room.');
     }
   };
 
@@ -175,7 +199,8 @@ export const SessionView: React.FC<SessionViewProps> = ({
         </h1>
         <p className="mt-1.5 text-sm text-[#57534E] dark:text-[#A8A095] max-w-2xl">
           Share the room code or QR with choir members and churchgoers so everyone follows the
-          director&apos;s live lyrics in real time, with full local caching if church Wi-Fi drops.
+          director&apos;s live lyrics in real time, backed by persistent cloud sync and full offline
+          caching.
         </p>
       </div>
 
@@ -214,9 +239,9 @@ export const SessionView: React.FC<SessionViewProps> = ({
                   )}
                   <span>
                     {syncStatus === 'connected'
-                      ? 'Connected to live sanctuary sync'
+                      ? 'Connected to live cloud sanctuary sync'
                       : syncStatus === 'reconnecting'
-                        ? 'Reconnecting to sanctuary server...'
+                        ? 'Syncing with cloud sanctuary...'
                         : 'Offline mode — cached lyrics active'}
                   </span>
                 </div>
@@ -306,7 +331,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
           </div>
         </section>
 
-        {/* Right Column: Role, Director PIN, & Offline Stability */}
+        {/* Right Column: Role, Persistent Director PIN, & Offline Stability */}
         <section className="space-y-8">
           {/* Device Role & Name */}
           <div className="rounded-2xl border border-[#E4DDD1] dark:border-[#2C2825] p-6 space-y-5">
@@ -372,55 +397,114 @@ export const SessionView: React.FC<SessionViewProps> = ({
               </div>
             </div>
 
-            {/* Optional Director PIN Protection */}
-            {identity.role === 'director' && (
+            {/* Director Account Bar */}
+            <div className="pt-4 border-t border-[#E4DDD1] dark:border-[#2C2825] flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0 text-xs">
+                <p className="font-medium text-[#1C1917] dark:text-[#F5F1E8]">
+                  {authUser ? authUser.email : 'Not signed in (Choir / Congregation)'}
+                </p>
+                <p className="mt-0.5 text-[#6B6359] dark:text-[#A39A8E]">
+                  {authUser
+                    ? isAuthorizedDirector
+                      ? 'Authorized Director for this room'
+                      : 'Signed in — PIN required for Director Mode'
+                    : 'Only choir directors need to sign in.'}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {authUser ? (
+                  <>
+                    {roomState.hasDirectorPin && isAuthorizedDirector && (
+                      <button
+                        type="button"
+                        onClick={() => void onLockThisDevice()}
+                        className="min-h-[38px] px-3 rounded-lg border border-[#D8D0C2] dark:border-[#322D28] text-xs font-medium text-[#1C1917] dark:text-[#F5F1E8] hover:bg-[#F2EEE6] dark:hover:bg-[#1E1B18] whitespace-nowrap cursor-pointer"
+                      >
+                        Lock Device
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void onSignOutDirector()}
+                      className="min-h-[38px] px-3 rounded-lg border border-[#D8D0C2] dark:border-[#322D28] text-xs font-medium text-[#6B6359] dark:text-[#A39A8E] hover:text-[#1C1917] dark:hover:text-[#F5F1E8] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      Sign Out
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void onSignInDirector()}
+                    className="min-h-[38px] px-3.5 rounded-lg bg-[#1C1917] dark:bg-[#F5F1E8] text-[#FAF8F4] dark:text-[#121110] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <LogIn className="w-3.5 h-3.5" />
+                    Director Sign-In
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Persistent Director PIN Protection */}
+            {canManagePin && (
               <div className="pt-4 border-t border-[#E4DDD1] dark:border-[#2C2825]">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Lock className="w-4 h-4 text-[#7F1D1D] dark:text-[#D4A259]" />
                   <h3 className="text-sm font-semibold text-[#1C1917] dark:text-[#F5F1E8]">
-                    Director PIN Lock
+                    Persistent Director PIN
                   </h3>
                   <span className="text-xs text-[#6B6359] dark:text-[#A39A8E]">
-                    · {roomState.hasDirectorPin ? 'Protected' : 'Not set'}
+                    ·{' '}
+                    {roomState.hasDirectorPin
+                      ? `Protected (v${roomState.pinVersion})`
+                      : 'Not set'}
                   </span>
                 </div>
-                <p className="mt-1 text-xs text-[#6B6359] dark:text-[#A39A8E]">
-                  Prevent accidental song pushes by parishioners during live Mass.
+                <p className="mt-1 text-xs leading-relaxed text-[#6B6359] dark:text-[#A39A8E]">
+                  Stored persistently in the cloud database for room{' '}
+                  <span className="font-mono">{roomState.roomCode}</span>. Stays locked across idle
+                  periods, device switches, and after publishing. Rotating the PIN instantly signs
+                  out prior devices.
                 </p>
 
                 <form onSubmit={handlePinSave} className="mt-3 space-y-2.5">
-                  {roomState.hasDirectorPin && (
+                  {roomState.hasDirectorPin && !isRoomOwnerOrAdmin && (
                     <input
                       type="password"
+                      required
                       value={currentPin}
                       onChange={(e) => setCurrentPin(e.target.value)}
                       placeholder="Current PIN"
                       className="w-full min-h-[40px] rounded-lg border border-[#D8D0C2] dark:border-[#322D28] bg-[#FAF8F4] dark:bg-[#1B1917] px-3 text-sm text-[#1C1917] dark:text-[#F5F1E8]"
                     />
                   )}
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap sm:flex-nowrap gap-2">
                     <input
                       type="password"
                       value={newPin}
                       onChange={(e) => setNewPin(e.target.value)}
                       placeholder={
-                        roomState.hasDirectorPin ? 'New PIN (4+ digits)' : 'Set 4+ digit PIN'
+                        roomState.hasDirectorPin ? 'New PIN (4–12 chars)' : 'Set 4–12 char PIN'
                       }
                       minLength={4}
                       maxLength={12}
+                      required
                       className="min-w-0 flex-1 min-h-[40px] rounded-lg border border-[#D8D0C2] dark:border-[#322D28] bg-[#FAF8F4] dark:bg-[#1B1917] px-3 text-sm text-[#1C1917] dark:text-[#F5F1E8]"
                     />
                     <button
                       type="submit"
-                      className="min-h-[40px] px-4 rounded-lg bg-[#1C1917] dark:bg-[#F5F1E8] text-[#FAF8F4] dark:text-[#121110] text-xs font-medium whitespace-nowrap cursor-pointer"
+                      disabled={savingPin}
+                      className="min-h-[40px] px-4 rounded-lg bg-[#1C1917] dark:bg-[#F5F1E8] text-[#FAF8F4] dark:text-[#121110] text-xs font-medium whitespace-nowrap disabled:opacity-50 cursor-pointer"
                     >
-                      Save PIN
+                      {savingPin ? 'Saving...' : roomState.hasDirectorPin ? 'Update PIN' : 'Save PIN'}
                     </button>
                     {roomState.hasDirectorPin && (
                       <button
                         type="button"
+                        disabled={savingPin}
                         onClick={() => void handlePinClear()}
-                        className="min-h-[40px] px-3 rounded-lg border border-[#D8D0C2] dark:border-[#322D28] text-xs font-medium text-[#7F1D1D] dark:text-[#F87171] whitespace-nowrap cursor-pointer"
+                        className="min-h-[40px] px-3 rounded-lg border border-[#D8D0C2] dark:border-[#322D28] text-xs font-medium text-[#7F1D1D] dark:text-[#F87171] whitespace-nowrap disabled:opacity-50 cursor-pointer"
                       >
                         Remove
                       </button>
@@ -446,8 +530,8 @@ export const SessionView: React.FC<SessionViewProps> = ({
                   </h2>
                 </div>
                 <p className="mt-1 text-xs text-[#6B6359] dark:text-[#A39A8E]">
-                  All hymns, stanzas, and Mass setlists are stored directly on this device so Mass
-                  never stalls if sanctuary Wi-Fi drops.
+                  All hymns, stanzas, and Mass setlists are stored locally via Firestore offline
+                  persistence and device storage so Mass never stalls if sanctuary Wi-Fi drops.
                 </p>
               </div>
             </div>

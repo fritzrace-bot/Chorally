@@ -1,0 +1,459 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Global Hardened Primitives
+    // =========================================================================
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomId(roomCode) {
+      return roomCode is string && roomCode.size() >= 1 && roomCode.size() <= 24 && roomCode.matches('^[A-Z0-9-]+$');
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'fritzrace@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function roomDoc(roomCode) {
+      return get(/databases/$(database)/documents/rooms/$(roomCode));
+    }
+
+    function roomDocAfter(roomCode) {
+      return getAfter(/databases/$(database)/documents/rooms/$(roomCode));
+    }
+
+    function isRoomOwner(roomCode) {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/rooms/$(roomCode)) &&
+        roomDoc(roomCode).data.ownerUid == request.auth.uid;
+    }
+
+    function isActiveRoomDirector(roomCode) {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/rooms/$(roomCode)) &&
+        (
+          roomDoc(roomCode).data.hasDirectorPin == false ||
+          (
+            exists(/databases/$(database)/documents/rooms/$(roomCode)/directors/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/rooms/$(roomCode)/directors/$(request.auth.uid)).data.pinVersion ==
+              roomDoc(roomCode).data.pinVersion
+          )
+        );
+    }
+
+    // =========================================================================
+    // Validation Blueprints (Anti-Update-Gap & Blueprint Synchronicity)
+    // =========================================================================
+
+    function isValidRoom(data, roomCode) {
+      return data.keys().hasAll([
+          'roomCode',
+          'ownerUid',
+          'activeSetlistId',
+          'liveSongId',
+          'liveStanzaIndex',
+          'liveCueText',
+          'liveCueId',
+          'hasDirectorPin',
+          'pinVersion',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'roomCode',
+          'ownerUid',
+          'activeSetlistId',
+          'liveSongId',
+          'liveStanzaIndex',
+          'liveCueText',
+          'liveCueId',
+          'hasDirectorPin',
+          'pinVersion',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.roomCode == roomCode &&
+        isValidId(data.ownerUid) &&
+        data.activeSetlistId is string && data.activeSetlistId.size() >= 1 && data.activeSetlistId.size() <= 80 && data.activeSetlistId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.liveSongId is string && data.liveSongId.size() >= 1 && data.liveSongId.size() <= 80 && data.liveSongId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.liveStanzaIndex is int && data.liveStanzaIndex >= 0 && data.liveStanzaIndex <= 200 &&
+        data.liveCueText is string && data.liveCueText.size() <= 140 &&
+        data.liveCueId is string && data.liveCueId.size() <= 80 &&
+        data.hasDirectorPin is bool &&
+        data.pinVersion is int && data.pinVersion >= 0 && data.pinVersion <= 100000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPinSecret(data) {
+      return data.keys().hasAll(['pinHash', 'pinVersion', 'updatedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['pinHash', 'previousPinProof', 'pinVersion', 'updatedBy', 'updatedAt']) &&
+        data.pinHash is string && data.pinHash.size() == 64 && data.pinHash.matches('^[a-f0-9]{64}$') &&
+        (!('previousPinProof' in data) || (data.previousPinProof is string && data.previousPinProof.size() <= 64)) &&
+        data.pinVersion is int && data.pinVersion >= 1 && data.pinVersion <= 100000 &&
+        data.updatedBy == request.auth.uid &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidDirectorGrant(data, uid) {
+      return data.keys().hasAll(['uid', 'displayName', 'pinVersion', 'pinProof', 'grantedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'pinVersion', 'pinProof', 'grantedAt']) &&
+        data.uid == uid &&
+        data.uid == request.auth.uid &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+        data.pinVersion is int && data.pinVersion >= 0 && data.pinVersion <= 100000 &&
+        data.pinProof is string && data.pinProof.size() <= 64 &&
+        data.grantedAt == request.time;
+    }
+
+    function isValidSong(data, songId, roomCode) {
+      return data.keys().hasAll([
+          'id',
+          'roomCode',
+          'title',
+          'category',
+          'pdfPage',
+          'keySignature',
+          'tempoNote',
+          'stanzas',
+          'deleted',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'roomCode',
+          'title',
+          'category',
+          'pdfPage',
+          'keySignature',
+          'tempoNote',
+          'stanzas',
+          'deleted',
+          'updatedAt'
+        ]) &&
+        data.id == songId &&
+        data.id.size() <= 80 &&
+        data.roomCode == roomCode &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.category in ['Entrance', 'Mass Parts', 'Offertory', 'Communion', 'Recessional'] &&
+        data.pdfPage is int && data.pdfPage >= 0 && data.pdfPage <= 500 &&
+        data.keySignature is string && data.keySignature.size() <= 32 &&
+        data.tempoNote is string && data.tempoNote.size() <= 80 &&
+        data.stanzas is list && data.stanzas.size() >= 1 && data.stanzas.size() <= 30 &&
+        data.stanzas[0] is map &&
+        data.deleted is bool &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidSetlist(data, setlistId, roomCode) {
+      return data.keys().hasAll([
+          'id',
+          'roomCode',
+          'name',
+          'occasion',
+          'items',
+          'deleted',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'roomCode',
+          'name',
+          'occasion',
+          'items',
+          'deleted',
+          'updatedAt'
+        ]) &&
+        data.id == setlistId &&
+        data.id.size() <= 80 &&
+        data.roomCode == roomCode &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        data.occasion is string && data.occasion.size() <= 100 &&
+        data.items is list && data.items.size() <= 40 &&
+        (data.items.size() == 0 || data.items[0] is map) &&
+        data.deleted is bool &&
+        data.updatedAt == request.time;
+    }
+
+    // =========================================================================
+    // Collection Rules
+    // =========================================================================
+
+    match /admins/{uid} {
+      allow get: if isVerifiedUser() && isValidId(uid) && request.auth.uid == uid;
+      allow list, write: if false;
+    }
+
+    match /rooms/{roomCode} {
+      // Single-document public read by exact room code (contains zero PII or secrets)
+      allow get: if isValidRoomId(roomCode);
+      // Never allow listing/scraping all rooms
+      allow list: if false;
+
+      allow create: if isVerifiedUser() &&
+        isValidRoomId(roomCode) &&
+        isValidRoom(incoming(), roomCode) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (incoming().hasDirectorPin == false && incoming().pinVersion == 0) ||
+          (
+            incoming().hasDirectorPin == true &&
+            incoming().pinVersion == 1 &&
+            existsAfter(/databases/$(database)/documents/rooms/$(roomCode)/secrets/pin) &&
+            getAfter(/databases/$(database)/documents/rooms/$(roomCode)/secrets/pin).data.pinVersion == 1
+          )
+        );
+
+      allow update: if isVerifiedUser() &&
+        isValidRoomId(roomCode) &&
+        isValidRoom(incoming(), roomCode) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action 1: Live push of hymn, stanza, active setlist, or conductor cue
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'activeSetlistId',
+              'liveSongId',
+              'liveStanzaIndex',
+              'liveCueText',
+              'liveCueId',
+              'updatedAt'
+            ]) &&
+            (isActiveRoomDirector(roomCode) || isAdmin())
+          ) ||
+          // Action 2: Set or rotate persistent Director PIN (atomic with secrets/pin)
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'hasDirectorPin',
+              'pinVersion',
+              'updatedAt'
+            ]) &&
+            incoming().hasDirectorPin == true &&
+            incoming().pinVersion == existing().pinVersion + 1 &&
+            existsAfter(/databases/$(database)/documents/rooms/$(roomCode)/secrets/pin) &&
+            getAfter(/databases/$(database)/documents/rooms/$(roomCode)/secrets/pin).data.pinVersion == incoming().pinVersion &&
+            (isActiveRoomDirector(roomCode) || isRoomOwner(roomCode) || isAdmin())
+          ) ||
+          // Action 3: Remove Director PIN (atomic deletion of secrets/pin)
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'hasDirectorPin',
+              'pinVersion',
+              'updatedAt'
+            ]) &&
+            incoming().hasDirectorPin == false &&
+            incoming().pinVersion == existing().pinVersion + 1 &&
+            !existsAfter(/databases/$(database)/documents/rooms/$(roomCode)/secrets/pin) &&
+            (isActiveRoomDirector(roomCode) || isRoomOwner(roomCode) || isAdmin())
+          )
+        );
+
+      allow delete: if isVerifiedUser() &&
+        isValidRoomId(roomCode) &&
+        (existing().ownerUid == request.auth.uid || isAdmin());
+
+      // Write-only Director PIN secret (strictly unreadable by any client)
+      match /secrets/{secretId} {
+        allow read: if false;
+
+        allow create: if isVerifiedUser() &&
+          isValidRoomId(roomCode) &&
+          secretId == 'pin' &&
+          isValidPinSecret(incoming()) &&
+          existsAfter(/databases/$(database)/documents/rooms/$(roomCode)) &&
+          roomDocAfter(roomCode).data.hasDirectorPin == true &&
+          roomDocAfter(roomCode).data.pinVersion == incoming().pinVersion &&
+          (
+            !exists(/databases/$(database)/documents/rooms/$(roomCode)) ||
+            isActiveRoomDirector(roomCode) ||
+            isRoomOwner(roomCode) ||
+            isAdmin()
+          );
+
+        allow update: if isVerifiedUser() &&
+          isValidRoomId(roomCode) &&
+          secretId == 'pin' &&
+          isValidPinSecret(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'pinHash',
+            'previousPinProof',
+            'pinVersion',
+            'updatedBy',
+            'updatedAt'
+          ]) &&
+          roomDocAfter(roomCode).data.hasDirectorPin == true &&
+          roomDocAfter(roomCode).data.pinVersion == incoming().pinVersion &&
+          (
+            isRoomOwner(roomCode) ||
+            isAdmin() ||
+            (
+              isActiveRoomDirector(roomCode) &&
+              'previousPinProof' in incoming() &&
+              incoming().previousPinProof == existing().pinHash
+            )
+          );
+
+        allow delete: if isVerifiedUser() &&
+          isValidRoomId(roomCode) &&
+          secretId == 'pin' &&
+          roomDocAfter(roomCode).data.hasDirectorPin == false &&
+          (isActiveRoomDirector(roomCode) || isRoomOwner(roomCode) || isAdmin());
+      }
+
+      // Persistent Verified Director Grants (keyed by Firebase Auth UID)
+      match /directors/{uid} {
+        allow get: if isVerifiedUser() &&
+          isValidRoomId(roomCode) &&
+          isValidId(uid) &&
+          (request.auth.uid == uid || isRoomOwner(roomCode) || isAdmin());
+        allow list: if false;
+
+        allow create: if isVerifiedUser() &&
+          isValidRoomId(roomCode) &&
+          isValidId(uid) &&
+          isValidDirectorGrant(incoming(), uid) &&
+          existsAfter(/databases/$(database)/documents/rooms/$(roomCode)) &&
+          incoming().pinVersion == roomDocAfter(roomCode).data.pinVersion &&
+          (
+            roomDocAfter(roomCode).data.hasDirectorPin == false ||
+            (
+              existsAfter(/databases/$(database)/documents/rooms/$(roomCode)/secrets/pin) &&
+              incoming().pinProof == getAfter(/databases/$(database)/documents/rooms/$(roomCode)/secrets/pin).data.pinHash
+            )
+          );
+
+        allow update: if isVerifiedUser() &&
+          isValidRoomId(roomCode) &&
+          isValidId(uid) &&
+          isValidDirectorGrant(incoming(), uid) &&
+          incoming().uid == existing().uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'pinVersion',
+            'pinProof',
+            'grantedAt'
+          ]) &&
+          existsAfter(/databases/$(database)/documents/rooms/$(roomCode)) &&
+          incoming().pinVersion == roomDocAfter(roomCode).data.pinVersion &&
+          (
+            roomDocAfter(roomCode).data.hasDirectorPin == false ||
+            (
+              existsAfter(/databases/$(database)/documents/rooms/$(roomCode)/secrets/pin) &&
+              incoming().pinProof == getAfter(/databases/$(database)/documents/rooms/$(roomCode)/secrets/pin).data.pinHash
+            )
+          );
+
+        allow delete: if isVerifiedUser() &&
+          isValidRoomId(roomCode) &&
+          isValidId(uid) &&
+          (request.auth.uid == uid || isRoomOwner(roomCode) || isAdmin());
+      }
+
+      // Custom or edited Hymns subcollection
+      match /songs/{songId} {
+        allow get: if isValidRoomId(roomCode) && isValidId(songId);
+        allow list: if isValidRoomId(roomCode) &&
+          resource.data.roomCode == roomCode &&
+          request.query.limit <= 100;
+
+        allow create: if isVerifiedUser() &&
+          isValidRoomId(roomCode) &&
+          isValidId(songId) &&
+          isValidSong(incoming(), songId, roomCode) &&
+          exists(/databases/$(database)/documents/rooms/$(roomCode)) &&
+          (isActiveRoomDirector(roomCode) || isAdmin());
+
+        allow update: if isVerifiedUser() &&
+          isValidRoomId(roomCode) &&
+          isValidId(songId) &&
+          isValidSong(incoming(), songId, roomCode) &&
+          incoming().id == existing().id &&
+          incoming().roomCode == existing().roomCode &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'category',
+            'pdfPage',
+            'keySignature',
+            'tempoNote',
+            'stanzas',
+            'deleted',
+            'updatedAt'
+          ]) &&
+          (isActiveRoomDirector(roomCode) || isAdmin());
+
+        allow delete: if isVerifiedUser() &&
+          isValidRoomId(roomCode) &&
+          isValidId(songId) &&
+          (isActiveRoomDirector(roomCode) || isAdmin());
+      }
+
+      // Custom or edited Mass Setlists subcollection
+      match /setlists/{setlistId} {
+        allow get: if isValidRoomId(roomCode) && isValidId(setlistId);
+        allow list: if isValidRoomId(roomCode) &&
+          resource.data.roomCode == roomCode &&
+          request.query.limit <= 50;
+
+        allow create: if isVerifiedUser() &&
+          isValidRoomId(roomCode) &&
+          isValidId(setlistId) &&
+          isValidSetlist(incoming(), setlistId, roomCode) &&
+          exists(/databases/$(database)/documents/rooms/$(roomCode)) &&
+          (isActiveRoomDirector(roomCode) || isAdmin());
+
+        allow update: if isVerifiedUser() &&
+          isValidRoomId(roomCode) &&
+          isValidId(setlistId) &&
+          isValidSetlist(incoming(), setlistId, roomCode) &&
+          incoming().id == existing().id &&
+          incoming().roomCode == existing().roomCode &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'occasion',
+            'items',
+            'deleted',
+            'updatedAt'
+          ]) &&
+          (isActiveRoomDirector(roomCode) || isAdmin());
+
+        allow delete: if isVerifiedUser() &&
+          isValidRoomId(roomCode) &&
+          isValidId(setlistId) &&
+          (isActiveRoomDirector(roomCode) || isAdmin());
+      }
+    }
+  }
+}

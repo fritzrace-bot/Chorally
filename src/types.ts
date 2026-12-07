@@ -18,8 +18,8 @@ export interface Song {
   title: string;
   category: LiturgicalCategory;
   pdfPage?: number;
-  tempoNote?: string;
   keySignature?: string;
+  tempoNote?: string;
   stanzas: Stanza[];
 }
 
@@ -55,53 +55,37 @@ export interface LiveCue {
 
 export interface RoomState {
   roomCode: string;
+  roomExists: boolean;
+  ownerUid: string | null;
   songs: Song[];
   setlists: Setlist[];
   activeSetlistId: string;
   liveSongId: string;
   liveStanzaIndex: number;
   liveCue: LiveCue | null;
-  directorPinHash?: string;
   hasDirectorPin: boolean;
+  pinVersion: number;
   updatedAt: string;
   participants: ConnectedParticipant[];
 }
 
-export type ServerEvent =
-  | { type: 'room:state'; payload: RoomState }
-  | {
-      type: 'live:updated';
-      payload: {
-        liveSongId: string;
-        liveStanzaIndex: number;
-        liveCue: LiveCue | null;
-        activeSetlistId: string;
-        updatedAt: string;
-      };
-    }
-  | {
-      type: 'catalog:updated';
-      payload: {
-        songs: Song[];
-        setlists: Setlist[];
-        activeSetlistId: string;
-        updatedAt: string;
-      };
-    }
-  | {
-      type: 'presence:updated';
-      payload: {
-        participants: ConnectedParticipant[];
-      };
-    }
-  | {
-      type: 'error';
-      payload: { message: string };
-    };
+export interface AuthUserSummary {
+  uid: string;
+  email: string | null;
+  displayName: string | null;
+  emailVerified: boolean;
+}
 
-export type ClientEvent =
+export type PresenceServerEvent = {
+  type: 'presence:updated';
+  payload: {
+    participants: ConnectedParticipant[];
+  };
+};
+
+export type PresenceClientEvent =
   | {
-      type: 'room:join';
+      type: 'presence:join';
       payload: {
         roomCode: string;
         clientId: string;
@@ -110,60 +94,9 @@ export type ClientEvent =
       };
     }
   | {
-      type: 'role:update';
+      type: 'presence:update';
       payload: {
-        role: ClientRole;
         name: string;
-      };
-    }
-  | {
-      type: 'director:push_live';
-      payload: {
-        liveSongId: string;
-        liveStanzaIndex: number;
-        activeSetlistId?: string;
-      };
-    }
-  | {
-      type: 'director:push_stanza';
-      payload: {
-        liveStanzaIndex: number;
-      };
-    }
-  | {
-      type: 'director:push_cue';
-      payload: {
-        text: string | null;
-      };
-    }
-  | {
-      type: 'director:set_active_setlist';
-      payload: {
-        activeSetlistId: string;
-        pushFirstSong?: boolean;
-      };
-    }
-  | {
-      type: 'setlist:save';
-      payload: {
-        setlist: Setlist;
-      };
-    }
-  | {
-      type: 'setlist:delete';
-      payload: {
-        setlistId: string;
-      };
-    }
-  | {
-      type: 'song:save';
-      payload: {
-        song: Song;
-      };
-    }
-  | {
-      type: 'song:delete';
-      payload: {
-        songId: string;
+        role: ClientRole;
       };
     };

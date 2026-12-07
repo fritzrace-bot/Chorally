@@ -1,10 +1,37 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
 import { DEFAULT_MASS_SONGS, DEFAULT_SETLISTS } from '../data/massSongs';
+import {
+  auth,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  hashRoomPin,
+  OperationType,
+} from '../firebase';
 import type {
-  ClientEvent,
+  AuthUserSummary,
   ClientRole,
+  ConnectedParticipant,
+  PresenceClientEvent,
+  PresenceServerEvent,
   RoomState,
-  ServerEvent,
   Setlist,
   Song,
 } from '../types';
@@ -12,14 +39,48 @@ import { useOnlineStatus } from './usePWAInstall';
 
 export type SyncStatus = 'connected' | 'reconnecting' | 'offline';
 
-const STORAGE_PREFIX = 'canticle_room_cache_v1:';
-const IDENTITY_KEY = 'canticle_identity_v1';
+const STORAGE_PREFIX = 'chorally_room_cache_v2:';
+const IDENTITY_KEY = 'chorally_identity_v2';
 
 interface StoredIdentity {
   clientId: string;
   name: string;
   role: ClientRole;
   roomCode: string;
+}
+
+interface FirestoreRoomDoc {
+  roomCode: string;
+  ownerUid: string;
+  activeSetlistId: string;
+  liveSongId: string;
+  liveStanzaIndex: number;
+  liveCueText: string;
+  liveCueId: string;
+  hasDirectorPin: boolean;
+  pinVersion: number;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+interface FirestoreSongDoc extends Song {
+  roomCode: string;
+  deleted: boolean;
+  updatedAt?: Timestamp;
+}
+
+interface FirestoreSetlistDoc extends Omit<Setlist, 'updatedAt'> {
+  roomCode: string;
+  deleted: boolean;
+  updatedAt?: Timestamp;
+}
+
+interface FirestoreDirectorDoc {
+  uid: string;
+  displayName: string;
+  pinVersion: number;
+  pinProof: string;
+  grantedAt?: Timestamp;
 }
 
 function normalizeRoomCode(raw: string | null | undefined): string {
@@ -31,10 +92,28 @@ function normalizeRoomCode(raw: string | null | undefined): string {
   return cleaned || 'SUNDAY-MASS';
 }
 
+function sanitizeId(raw: string, maxLen: number): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '-')
+    .replace(/-+/g, '-')
+    .slice(0, maxLen);
+  return cleaned || `id-${Date.now()}`;
+}
+
+function timestampToIso(ts: unknown): string {
+  if (ts && typeof ts === 'object' && 'toDate' in ts && typeof (ts as Timestamp).toDate === 'function') {
+    return (ts as Timestamp).toDate().toISOString();
+  }
+  return new Date().toISOString();
+}
+
 function createFallbackRoomState(roomCode: string): RoomState {
   const firstSetlist = DEFAULT_SETLISTS[0];
   return {
     roomCode,
+    roomExists: false,
+    ownerUid: null,
     songs: DEFAULT_MASS_SONGS,
     setlists: DEFAULT_SETLISTS,
     activeSetlistId: firstSetlist.id,
@@ -42,6 +121,7 @@ function createFallbackRoomState(roomCode: string): RoomState {
     liveStanzaIndex: 0,
     liveCue: null,
     hasDirectorPin: false,
+    pinVersion: 0,
     updatedAt: new Date().toISOString(),
     participants: [],
   };
@@ -50,7 +130,6 @@ function createFallbackRoomState(roomCode: string): RoomState {
 function loadIdentity(): StoredIdentity {
   const params = new URLSearchParams(window.location.search);
   const urlRoom = params.get('room');
-  const urlRole = params.get('role');
 
   try {
     const raw = localStorage.getItem(IDENTITY_KEY);
@@ -59,14 +138,7 @@ function loadIdentity(): StoredIdentity {
       return {
         clientId: parsed.clientId || crypto.randomUUID(),
         name: parsed.name || 'Choir Member',
-        role:
-          urlRole === 'director'
-            ? 'director'
-            : urlRole === 'member'
-              ? 'member'
-              : parsed.role === 'director'
-                ? 'director'
-                : 'member',
+        role: parsed.role === 'director' ? 'director' : 'member',
         roomCode: normalizeRoomCode(urlRoom || parsed.roomCode || 'SUNDAY-MASS'),
       };
     }
@@ -80,7 +152,7 @@ function loadIdentity(): StoredIdentity {
         ? crypto.randomUUID()
         : `client-${Math.random().toString(36).slice(2, 10)}`,
     name: 'Choir Member',
-    role: urlRole === 'director' ? 'director' : 'member',
+    role: 'member',
     roomCode: normalizeRoomCode(urlRoom || 'SUNDAY-MASS'),
   };
 }
@@ -113,6 +185,84 @@ function saveCachedRoom(roomCode: string, state: RoomState): string {
   return cachedAt;
 }
 
+function mergeSongs(overrides: Map<string, FirestoreSongDoc>): Song[] {
+  const result: Song[] = [];
+  const seen = new Set<string>();
+
+  for (const base of DEFAULT_MASS_SONGS) {
+    seen.add(base.id);
+    const ov = overrides.get(base.id);
+    if (ov) {
+      if (!ov.deleted) {
+        result.push({
+          id: ov.id,
+          title: ov.title,
+          category: ov.category,
+          pdfPage: ov.pdfPage || undefined,
+          keySignature: ov.keySignature || undefined,
+          tempoNote: ov.tempoNote || undefined,
+          stanzas: ov.stanzas,
+        });
+      }
+    } else {
+      result.push(base);
+    }
+  }
+
+  for (const [id, ov] of overrides.entries()) {
+    if (!seen.has(id) && !ov.deleted) {
+      result.push({
+        id: ov.id,
+        title: ov.title,
+        category: ov.category,
+        pdfPage: ov.pdfPage || undefined,
+        keySignature: ov.keySignature || undefined,
+        tempoNote: ov.tempoNote || undefined,
+        stanzas: ov.stanzas,
+      });
+    }
+  }
+
+  return result.length > 0 ? result : DEFAULT_MASS_SONGS;
+}
+
+function mergeSetlists(overrides: Map<string, FirestoreSetlistDoc>): Setlist[] {
+  const result: Setlist[] = [];
+  const seen = new Set<string>();
+
+  for (const base of DEFAULT_SETLISTS) {
+    seen.add(base.id);
+    const ov = overrides.get(base.id);
+    if (ov) {
+      if (!ov.deleted) {
+        result.push({
+          id: ov.id,
+          name: ov.name,
+          occasion: ov.occasion,
+          updatedAt: timestampToIso(ov.updatedAt),
+          items: ov.items,
+        });
+      }
+    } else {
+      result.push(base);
+    }
+  }
+
+  for (const [id, ov] of overrides.entries()) {
+    if (!seen.has(id) && !ov.deleted) {
+      result.push({
+        id: ov.id,
+        name: ov.name,
+        occasion: ov.occasion,
+        updatedAt: timestampToIso(ov.updatedAt),
+        items: ov.items,
+      });
+    }
+  }
+
+  return result.length > 0 ? result : DEFAULT_SETLISTS;
+}
+
 export function useChoirSync() {
   const isOnline = useOnlineStatus();
   const [identity, setIdentity] = useState<StoredIdentity>(() => loadIdentity());
@@ -123,12 +273,45 @@ export function useChoirSync() {
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(isOnline ? 'reconnecting' : 'offline');
   const [lastSyncEventId, setLastSyncEventId] = useState<number>(0);
 
-  const wsRef = useRef<WebSocket | null>(null);
-  const pendingQueueRef = useRef<ClientEvent[]>([]);
-  const reconnectTimerRef = useRef<number | null>(null);
-  const retryCountRef = useRef<number>(0);
+  const [authReady, setAuthReady] = useState(false);
+  const [authUser, setAuthUser] = useState<AuthUserSummary | null>(null);
+  const [directorGrant, setDirectorGrant] = useState<FirestoreDirectorDoc | null>(null);
+  const [directorGrantLoaded, setDirectorGrantLoaded] = useState(false);
+
+  const songOverridesRef = useRef<Map<string, FirestoreSongDoc>>(new Map());
+  const setlistOverridesRef = useRef<Map<string, FirestoreSetlistDoc>>(new Map());
+  const roomStateRef = useRef<RoomState>(roomState);
+  roomStateRef.current = roomState;
+
   const identityRef = useRef<StoredIdentity>(identity);
   identityRef.current = identity;
+
+  const presenceWsRef = useRef<WebSocket | null>(null);
+
+  // Listen to Firebase Authentication state
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      if (fbUser) {
+        setAuthUser({
+          uid: fbUser.uid,
+          email: fbUser.email,
+          displayName: fbUser.displayName,
+          emailVerified: fbUser.emailVerified,
+        });
+        if (fbUser.displayName) {
+          setIdentity((prev) =>
+            prev.name === 'Choir Member' ? { ...prev, name: fbUser.displayName || prev.name } : prev
+          );
+        }
+      } else {
+        setAuthUser(null);
+        setDirectorGrant(null);
+        setDirectorGrantLoaded(true);
+      }
+      setAuthReady(true);
+    });
+    return unsub;
+  }, []);
 
   // Persist identity & keep URL query param clean
   useEffect(() => {
@@ -150,146 +333,250 @@ export function useChoirSync() {
     setLastCachedAt(timestamp);
   }, [roomState]);
 
-  const sendSocketEvent = useCallback((event: ClientEvent) => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(event));
-    } else {
-      // Keep only the latest live push / stanza events if offline
-      if (event.type === 'director:push_live' || event.type === 'director:push_stanza') {
-        pendingQueueRef.current = pendingQueueRef.current.filter(
-          (queued) => queued.type !== event.type
-        );
+  // Compute persistent Director authorization status
+  const isAuthorizedDirector = useMemo(() => {
+    if (!authUser || !authUser.emailVerified) return false;
+    if (!roomState.roomExists || !roomState.hasDirectorPin) return true;
+    return Boolean(directorGrant && directorGrant.pinVersion === roomState.pinVersion);
+  }, [authUser, roomState.roomExists, roomState.hasDirectorPin, roomState.pinVersion, directorGrant]);
+
+  const isRoomOwnerOrAdmin = useMemo(() => {
+    if (!authUser || !authUser.emailVerified) return false;
+    if (authUser.email === 'fritzrace@gmail.com') return true;
+    return Boolean(roomState.ownerUid && roomState.ownerUid === authUser.uid);
+  }, [authUser, roomState.ownerUid]);
+
+  // Automatically drop back to member view if PIN was rotated/enabled by another device or user signed out
+  useEffect(() => {
+    if (!authReady) return;
+    if (identity.role === 'director') {
+      if (!authUser) {
+        setIdentity((prev) => ({ ...prev, role: 'member' }));
+      } else if (roomState.hasDirectorPin && directorGrantLoaded && !isAuthorizedDirector) {
+        setIdentity((prev) => ({ ...prev, role: 'member' }));
       }
-      pendingQueueRef.current.push(event);
     }
-  }, []);
+  }, [
+    authReady,
+    authUser,
+    identity.role,
+    roomState.hasDirectorPin,
+    directorGrantLoaded,
+    isAuthorizedDirector,
+  ]);
 
-  const refreshOfflineCache = useCallback(async (targetRoomCode?: string): Promise<boolean> => {
-    const code = normalizeRoomCode(targetRoomCode || identityRef.current.roomCode);
-    try {
-      const response = await fetch(`/api/rooms/${encodeURIComponent(code)}`, {
-        cache: 'no-store',
-      });
-      if (!response.ok) return false;
-      const fresh = (await response.json()) as RoomState;
-      setRoomState(fresh);
-      const cachedAt = saveCachedRoom(code, fresh);
-      setLastCachedAt(cachedAt);
-      return true;
-    } catch {
-      return false;
+  // Subscribe to Firestore Room, Songs, and Setlists (works for both congregation and directors!)
+  useEffect(() => {
+    const roomCode = identity.roomCode;
+    songOverridesRef.current = new Map();
+    setlistOverridesRef.current = new Map();
+
+    const roomPath = `rooms/${roomCode}`;
+    const roomRef = doc(db, 'rooms', roomCode);
+
+    const unsubRoom = onSnapshot(
+      roomRef,
+      { includeMetadataChanges: true },
+      (snap) => {
+        if (!isOnline) {
+          setSyncStatus('offline');
+        } else {
+          setSyncStatus(snap.metadata.fromCache ? 'reconnecting' : 'connected');
+        }
+
+        if (snap.exists()) {
+          const data = snap.data() as FirestoreRoomDoc;
+          setRoomState((prev) => ({
+            ...prev,
+            roomCode,
+            roomExists: true,
+            ownerUid: data.ownerUid || null,
+            activeSetlistId: data.activeSetlistId || prev.activeSetlistId,
+            liveSongId: data.liveSongId || prev.liveSongId,
+            liveStanzaIndex: typeof data.liveStanzaIndex === 'number' ? data.liveStanzaIndex : 0,
+            liveCue: data.liveCueText
+              ? {
+                  id: data.liveCueId || 'cue',
+                  text: data.liveCueText,
+                  issuedAt: timestampToIso(data.updatedAt),
+                }
+              : null,
+            hasDirectorPin: Boolean(data.hasDirectorPin),
+            pinVersion: typeof data.pinVersion === 'number' ? data.pinVersion : 0,
+            updatedAt: timestampToIso(data.updatedAt),
+          }));
+          setLastSyncEventId((n) => n + 1);
+        } else {
+          setRoomState((prev) => ({
+            ...prev,
+            roomCode,
+            roomExists: false,
+            ownerUid: null,
+            hasDirectorPin: false,
+            pinVersion: 0,
+          }));
+        }
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.GET, roomPath);
+      }
+    );
+
+    const songsPath = `rooms/${roomCode}/songs`;
+    const songsQuery = query(
+      collection(db, 'rooms', roomCode, 'songs'),
+      where('roomCode', '==', roomCode),
+      limit(100)
+    );
+    const unsubSongs = onSnapshot(
+      songsQuery,
+      (snap) => {
+        const nextMap = new Map<string, FirestoreSongDoc>();
+        snap.forEach((docSnap) => {
+          nextMap.set(docSnap.id, docSnap.data() as FirestoreSongDoc);
+        });
+        songOverridesRef.current = nextMap;
+        setRoomState((prev) => ({
+          ...prev,
+          songs: mergeSongs(nextMap),
+        }));
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, songsPath);
+      }
+    );
+
+    const setlistsPath = `rooms/${roomCode}/setlists`;
+    const setlistsQuery = query(
+      collection(db, 'rooms', roomCode, 'setlists'),
+      where('roomCode', '==', roomCode),
+      limit(50)
+    );
+    const unsubSetlists = onSnapshot(
+      setlistsQuery,
+      (snap) => {
+        const nextMap = new Map<string, FirestoreSetlistDoc>();
+        snap.forEach((docSnap) => {
+          nextMap.set(docSnap.id, docSnap.data() as FirestoreSetlistDoc);
+        });
+        setlistOverridesRef.current = nextMap;
+        setRoomState((prev) => {
+          const merged = mergeSetlists(nextMap);
+          const activeExists = merged.some((sl) => sl.id === prev.activeSetlistId);
+          return {
+            ...prev,
+            setlists: merged,
+            activeSetlistId: activeExists ? prev.activeSetlistId : merged[0].id,
+          };
+        });
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, setlistsPath);
+      }
+    );
+
+    return () => {
+      unsubRoom();
+      unsubSongs();
+      unsubSetlists();
+    };
+  }, [identity.roomCode, isOnline]);
+
+  // Subscribe to this signed-in user's persistent Director Grant doc for the current room
+  useEffect(() => {
+    if (!authReady || !authUser) {
+      setDirectorGrant(null);
+      setDirectorGrantLoaded(true);
+      return;
     }
-  }, []);
 
-  // Real-time WebSocket connection lifecycle
+    setDirectorGrantLoaded(false);
+    const grantPath = `rooms/${identity.roomCode}/directors/${authUser.uid}`;
+    const grantRef = doc(db, 'rooms', identity.roomCode, 'directors', authUser.uid);
+
+    const unsub = onSnapshot(
+      grantRef,
+      (snap) => {
+        setDirectorGrant(snap.exists() ? (snap.data() as FirestoreDirectorDoc) : null);
+        setDirectorGrantLoaded(true);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.GET, grantPath);
+      }
+    );
+
+    return unsub;
+  }, [authReady, authUser, identity.roomCode]);
+
+  // Lightweight WebSocket Presence (ephemeral online participants only)
   useEffect(() => {
     if (!isOnline) {
       setSyncStatus('offline');
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
+      if (presenceWsRef.current) {
+        presenceWsRef.current.close();
+        presenceWsRef.current = null;
       }
       return;
     }
 
     let disposed = false;
+    let retryTimer: number | null = null;
+    let retries = 0;
 
     const connect = () => {
       if (disposed) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${protocol}//${window.location.host}/ws`;
-
       try {
         const ws = new WebSocket(wsUrl);
-        wsRef.current = ws;
+        presenceWsRef.current = ws;
 
         ws.onopen = () => {
           if (disposed) {
             ws.close();
             return;
           }
-          retryCountRef.current = 0;
-          setSyncStatus('connected');
-
-          const current = identityRef.current;
-          const joinEvent: ClientEvent = {
-            type: 'room:join',
+          retries = 0;
+          const curr = identityRef.current;
+          const joinMsg: PresenceClientEvent = {
+            type: 'presence:join',
             payload: {
-              roomCode: current.roomCode,
-              clientId: current.clientId,
-              name: current.name,
-              role: current.role,
+              roomCode: curr.roomCode,
+              clientId: curr.clientId,
+              name: curr.name,
+              role: curr.role,
             },
           };
-          ws.send(JSON.stringify(joinEvent));
-
-          // Flush queued offline director actions
-          if (pendingQueueRef.current.length > 0) {
-            const toFlush = [...pendingQueueRef.current];
-            pendingQueueRef.current = [];
-            for (const queued of toFlush) {
-              ws.send(JSON.stringify(queued));
-            }
-          }
+          ws.send(JSON.stringify(joinMsg));
         };
 
         ws.onmessage = (msg) => {
-          let event: ServerEvent;
           try {
-            event = JSON.parse(String(msg.data)) as ServerEvent;
+            const event = JSON.parse(String(msg.data)) as PresenceServerEvent;
+            if (event.type === 'presence:updated') {
+              setRoomState((prev) => ({
+                ...prev,
+                participants: event.payload.participants as ConnectedParticipant[],
+              }));
+            }
           } catch {
-            return;
-          }
-
-          switch (event.type) {
-            case 'room:state':
-              setRoomState(event.payload);
-              setLastSyncEventId((n) => n + 1);
-              break;
-            case 'live:updated':
-              setRoomState((prev) => ({
-                ...prev,
-                liveSongId: event.payload.liveSongId,
-                liveStanzaIndex: event.payload.liveStanzaIndex,
-                liveCue: event.payload.liveCue,
-                activeSetlistId: event.payload.activeSetlistId,
-                updatedAt: event.payload.updatedAt,
-              }));
-              setLastSyncEventId((n) => n + 1);
-              break;
-            case 'catalog:updated':
-              setRoomState((prev) => ({
-                ...prev,
-                songs: event.payload.songs,
-                setlists: event.payload.setlists,
-                activeSetlistId: event.payload.activeSetlistId,
-                updatedAt: event.payload.updatedAt,
-              }));
-              break;
-            case 'presence:updated':
-              setRoomState((prev) => ({
-                ...prev,
-                participants: event.payload.participants,
-              }));
-              break;
+            // ignore malformed presence
           }
         };
 
         ws.onclose = () => {
           if (disposed) return;
-          wsRef.current = null;
-          setSyncStatus(navigator.onLine ? 'reconnecting' : 'offline');
-          const delay = Math.min(8000, 1000 * Math.pow(1.7, retryCountRef.current));
-          retryCountRef.current += 1;
-          reconnectTimerRef.current = window.setTimeout(connect, delay);
+          presenceWsRef.current = null;
+          const delay = Math.min(10000, 1500 * Math.pow(1.6, retries));
+          retries += 1;
+          retryTimer = window.setTimeout(connect, delay);
         };
 
         ws.onerror = () => {
           ws.close();
         };
       } catch {
-        setSyncStatus('offline');
+        // presence optional
       }
     };
 
@@ -297,15 +584,114 @@ export function useChoirSync() {
 
     return () => {
       disposed = true;
-      if (reconnectTimerRef.current) {
-        clearTimeout(reconnectTimerRef.current);
-      }
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
+      if (retryTimer) clearTimeout(retryTimer);
+      if (presenceWsRef.current) {
+        presenceWsRef.current.close();
+        presenceWsRef.current = null;
       }
     };
   }, [isOnline, identity.roomCode]);
+
+  const sendPresenceUpdate = useCallback((name: string, role: ClientRole) => {
+    const ws = presenceWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      const msg: PresenceClientEvent = {
+        type: 'presence:update',
+        payload: { name, role },
+      };
+      ws.send(JSON.stringify(msg));
+    }
+  }, []);
+
+  // Ensure the room document exists in Firestore before a director updates it
+  const ensureRoomExists = useCallback(
+    async (overrides?: Partial<{ activeSetlistId: string; liveSongId: string; liveStanzaIndex: number; liveCueText: string; liveCueId: string }>): Promise<boolean> => {
+      const currentUser = auth.currentUser;
+      if (!currentUser || !currentUser.emailVerified) return false;
+
+      const state = roomStateRef.current;
+      const roomCode = state.roomCode;
+      const roomRef = doc(db, 'rooms', roomCode);
+
+      if (state.roomExists) return true;
+
+      try {
+        const existingSnap = await getDoc(roomRef);
+        if (existingSnap.exists()) return true;
+
+        const batch = writeBatch(db);
+        batch.set(roomRef, {
+          roomCode,
+          ownerUid: currentUser.uid,
+          activeSetlistId: sanitizeId(overrides?.activeSetlistId || state.activeSetlistId, 80),
+          liveSongId: sanitizeId(overrides?.liveSongId || state.liveSongId, 80),
+          liveStanzaIndex: Math.max(0, Math.min(200, overrides?.liveStanzaIndex ?? state.liveStanzaIndex)),
+          liveCueText: (overrides?.liveCueText ?? state.liveCue?.text ?? '').slice(0, 140),
+          liveCueId: (overrides?.liveCueId ?? state.liveCue?.id ?? '').slice(0, 80),
+          hasDirectorPin: false,
+          pinVersion: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        batch.set(doc(db, 'rooms', roomCode, 'directors', currentUser.uid), {
+          uid: currentUser.uid,
+          displayName: (identityRef.current.name || currentUser.displayName || 'Choir Director').slice(0, 60),
+          pinVersion: 0,
+          pinProof: '',
+          grantedAt: serverTimestamp(),
+        });
+        await batch.commit();
+        return true;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, `rooms/${roomCode}`);
+      }
+    },
+    []
+  );
+
+  const signInDirector = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const cred = await signInWithPopup(auth, googleProvider);
+      if (!cred.user.emailVerified) {
+        return { ok: false, error: 'Please sign in with a verified Google account.' };
+      }
+      return { ok: true };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Sign-in cancelled.';
+      if (msg.includes('popup-closed-by-user')) {
+        return { ok: false, error: 'Sign-in was cancelled.' };
+      }
+      return { ok: false, error: 'Unable to sign in right now. Please try again.' };
+    }
+  }, []);
+
+  const signOutDirector = useCallback(async () => {
+    try {
+      await signOut(auth);
+    } finally {
+      setIdentity((prev) => {
+        sendPresenceUpdate(prev.name, 'member');
+        return { ...prev, role: 'member' };
+      });
+    }
+  }, [sendPresenceUpdate]);
+
+  const lockThisDevice = useCallback(async () => {
+    const currentUser = auth.currentUser;
+    const roomCode = roomStateRef.current.roomCode;
+    if (currentUser && roomStateRef.current.hasDirectorPin) {
+      const grantPath = `rooms/${roomCode}/directors/${currentUser.uid}`;
+      try {
+        await deleteDoc(doc(db, 'rooms', roomCode, 'directors', currentUser.uid));
+      } catch (error) {
+        handleFirestoreError(error, OperationType.DELETE, grantPath);
+      }
+    }
+    setIdentity((prev) => {
+      sendPresenceUpdate(prev.name, 'member');
+      return { ...prev, role: 'member' };
+    });
+  }, [sendPresenceUpdate]);
 
   const updateProfile = useCallback(
     (updates: Partial<{ name: string; role: ClientRole }>) => {
@@ -315,14 +701,11 @@ export function useChoirSync() {
           name: updates.name !== undefined ? updates.name : prev.name,
           role: updates.role !== undefined ? updates.role : prev.role,
         };
-        sendSocketEvent({
-          type: 'role:update',
-          payload: { name: next.name, role: next.role },
-        });
+        sendPresenceUpdate(next.name, next.role);
         return next;
       });
     },
-    [sendSocketEvent]
+    [sendPresenceUpdate]
   );
 
   const switchRoom = useCallback((rawRoomCode: string) => {
@@ -330,198 +713,558 @@ export function useChoirSync() {
     const cached = loadCachedRoom(code);
     setRoomState(cached.state);
     setLastCachedAt(cached.cachedAt);
-    pendingQueueRef.current = [];
-    setIdentity((prev) => ({ ...prev, roomCode: code }));
+    setDirectorGrant(null);
+    setIdentity((prev) => ({ ...prev, roomCode: code, role: 'member' }));
   }, []);
+
+  const unlockDirectorWithPin = useCallback(
+    async (pin: string): Promise<{ ok: boolean; error?: string }> => {
+      const currentUser = auth.currentUser;
+      if (!currentUser || !currentUser.emailVerified) {
+        return { ok: false, error: 'Please sign in with Google first.' };
+      }
+
+      const state = roomStateRef.current;
+      const roomCode = state.roomCode;
+      const cleanPin = pin.trim();
+      if (!cleanPin) {
+        return { ok: false, error: 'Please enter the Director PIN.' };
+      }
+
+      const pinProof = await hashRoomPin(roomCode, cleanPin);
+      const grantRef = doc(db, 'rooms', roomCode, 'directors', currentUser.uid);
+
+      try {
+        await setDoc(grantRef, {
+          uid: currentUser.uid,
+          displayName: (identityRef.current.name || currentUser.displayName || 'Choir Director').slice(0, 60),
+          pinVersion: state.pinVersion,
+          pinProof,
+          grantedAt: serverTimestamp(),
+        });
+        setIdentity((prev) => {
+          sendPresenceUpdate(prev.name, 'director');
+          return { ...prev, role: 'director' };
+        });
+        return { ok: true };
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('denied')) {
+          return { ok: false, error: 'Incorrect Director PIN. Please try again.' };
+        }
+        return { ok: false, error: 'Unable to verify PIN while offline. Reconnect and try again.' };
+      }
+    },
+    [sendPresenceUpdate]
+  );
+
+  const configureDirectorPin = useCallback(
+    async (
+      action: 'set' | 'clear',
+      pin?: string,
+      currentPin?: string
+    ): Promise<string | null> => {
+      const currentUser = auth.currentUser;
+      if (!currentUser || !currentUser.emailVerified) {
+        return 'Sign in with Google to configure the Director PIN.';
+      }
+      if (!navigator.onLine) {
+        return 'Offline — connect to the sanctuary network to update the Director PIN.';
+      }
+
+      const state = roomStateRef.current;
+      const roomCode = state.roomCode;
+      const roomRef = doc(db, 'rooms', roomCode);
+      const secretRef = doc(db, 'rooms', roomCode, 'secrets', 'pin');
+      const directorRef = doc(db, 'rooms', roomCode, 'directors', currentUser.uid);
+
+      if (action === 'set') {
+        const cleanPin = (pin || '').trim();
+        if (cleanPin.length < 4 || cleanPin.length > 12) {
+          return 'PIN must be between 4 and 12 characters.';
+        }
+
+        const pinHash = await hashRoomPin(roomCode, cleanPin);
+        const prevProof = currentPin?.trim()
+          ? await hashRoomPin(roomCode, currentPin.trim())
+          : undefined;
+
+        const batch = writeBatch(db);
+        const existingSnap = await getDoc(roomRef);
+
+        if (!existingSnap.exists()) {
+          batch.set(roomRef, {
+            roomCode,
+            ownerUid: currentUser.uid,
+            activeSetlistId: sanitizeId(state.activeSetlistId, 80),
+            liveSongId: sanitizeId(state.liveSongId, 80),
+            liveStanzaIndex: Math.max(0, Math.min(200, state.liveStanzaIndex)),
+            liveCueText: (state.liveCue?.text ?? '').slice(0, 140),
+            liveCueId: (state.liveCue?.id ?? '').slice(0, 80),
+            hasDirectorPin: true,
+            pinVersion: 1,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(secretRef, {
+            pinHash,
+            pinVersion: 1,
+            updatedBy: currentUser.uid,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(directorRef, {
+            uid: currentUser.uid,
+            displayName: (identityRef.current.name || currentUser.displayName || 'Choir Director').slice(0, 60),
+            pinVersion: 1,
+            pinProof: pinHash,
+            grantedAt: serverTimestamp(),
+          });
+        } else {
+          const currentData = existingSnap.data() as FirestoreRoomDoc;
+          const nextVersion = (currentData.pinVersion || 0) + 1;
+
+          batch.update(roomRef, {
+            hasDirectorPin: true,
+            pinVersion: nextVersion,
+            updatedAt: serverTimestamp(),
+          });
+
+          const secretPayload: Record<string, unknown> = {
+            pinHash,
+            pinVersion: nextVersion,
+            updatedBy: currentUser.uid,
+            updatedAt: serverTimestamp(),
+          };
+          if (prevProof) {
+            secretPayload.previousPinProof = prevProof;
+          }
+          batch.set(secretRef, secretPayload);
+
+          batch.set(directorRef, {
+            uid: currentUser.uid,
+            displayName: (identityRef.current.name || currentUser.displayName || 'Choir Director').slice(0, 60),
+            pinVersion: nextVersion,
+            pinProof: pinHash,
+            grantedAt: serverTimestamp(),
+          });
+        }
+
+        try {
+          await batch.commit();
+          return null;
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          if (msg.toLowerCase().includes('permission')) {
+            return 'Current PIN is incorrect or you do not have permission to change it.';
+          }
+          return 'Unable to save Director PIN right now.';
+        }
+      }
+
+      // Clear PIN
+      try {
+        const existingSnap = await getDoc(roomRef);
+        if (!existingSnap.exists()) return null;
+        const currentData = existingSnap.data() as FirestoreRoomDoc;
+        const nextVersion = (currentData.pinVersion || 0) + 1;
+
+        const batch = writeBatch(db);
+        batch.update(roomRef, {
+          hasDirectorPin: false,
+          pinVersion: nextVersion,
+          updatedAt: serverTimestamp(),
+        });
+        batch.delete(secretRef);
+        await batch.commit();
+        return null;
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (msg.toLowerCase().includes('permission')) {
+          return 'Only the room owner or an authorized director can remove the PIN.';
+        }
+        return 'Unable to remove Director PIN right now.';
+      }
+    },
+    []
+  );
 
   const pushLiveSong = useCallback(
     (songId: string, stanzaIndex = 0, activeSetlistId?: string) => {
+      const cleanSongId = sanitizeId(songId, 80);
+      const cleanSetlistId = sanitizeId(activeSetlistId || roomStateRef.current.activeSetlistId, 80);
+      const cleanStanza = Math.max(0, Math.min(200, Math.floor(stanzaIndex)));
+
       setRoomState((prev) => ({
         ...prev,
-        liveSongId: songId,
-        liveStanzaIndex: stanzaIndex,
-        activeSetlistId: activeSetlistId || prev.activeSetlistId,
+        liveSongId: cleanSongId,
+        liveStanzaIndex: cleanStanza,
+        activeSetlistId: cleanSetlistId,
         updatedAt: new Date().toISOString(),
       }));
-      sendSocketEvent({
-        type: 'director:push_live',
-        payload: { liveSongId: songId, liveStanzaIndex: stanzaIndex, activeSetlistId },
-      });
+
+      void (async () => {
+        const roomCode = roomStateRef.current.roomCode;
+        const ready = await ensureRoomExists({
+          liveSongId: cleanSongId,
+          liveStanzaIndex: cleanStanza,
+          activeSetlistId: cleanSetlistId,
+        });
+        if (!ready) return;
+        const roomPath = `rooms/${roomCode}`;
+        try {
+          await updateDoc(doc(db, 'rooms', roomCode), {
+            liveSongId: cleanSongId,
+            liveStanzaIndex: cleanStanza,
+            activeSetlistId: cleanSetlistId,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, roomPath);
+        }
+      })();
     },
-    [sendSocketEvent]
+    [ensureRoomExists]
   );
 
   const pushStanza = useCallback(
     (stanzaIndex: number) => {
+      const cleanStanza = Math.max(0, Math.min(200, Math.floor(stanzaIndex)));
       setRoomState((prev) => ({
         ...prev,
-        liveStanzaIndex: stanzaIndex,
+        liveStanzaIndex: cleanStanza,
         updatedAt: new Date().toISOString(),
       }));
-      sendSocketEvent({
-        type: 'director:push_stanza',
-        payload: { liveStanzaIndex: stanzaIndex },
-      });
+
+      void (async () => {
+        const roomCode = roomStateRef.current.roomCode;
+        const ready = await ensureRoomExists({ liveStanzaIndex: cleanStanza });
+        if (!ready) return;
+        const roomPath = `rooms/${roomCode}`;
+        try {
+          await updateDoc(doc(db, 'rooms', roomCode), {
+            liveStanzaIndex: cleanStanza,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, roomPath);
+        }
+      })();
     },
-    [sendSocketEvent]
+    [ensureRoomExists]
   );
 
   const pushCue = useCallback(
     (text: string | null) => {
+      const cleanText = text ? text.trim().slice(0, 140) : '';
+      const cueId = cleanText ? `cue-${Date.now()}` : '';
+
       setRoomState((prev) => ({
         ...prev,
-        liveCue: text
-          ? { id: `local-${Date.now()}`, text, issuedAt: new Date().toISOString() }
+        liveCue: cleanText
+          ? { id: cueId, text: cleanText, issuedAt: new Date().toISOString() }
           : null,
         updatedAt: new Date().toISOString(),
       }));
-      sendSocketEvent({
-        type: 'director:push_cue',
-        payload: { text },
-      });
+
+      void (async () => {
+        const roomCode = roomStateRef.current.roomCode;
+        const ready = await ensureRoomExists({ liveCueText: cleanText, liveCueId: cueId });
+        if (!ready) return;
+        const roomPath = `rooms/${roomCode}`;
+        try {
+          await updateDoc(doc(db, 'rooms', roomCode), {
+            liveCueText: cleanText,
+            liveCueId: cueId,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, roomPath);
+        }
+      })();
     },
-    [sendSocketEvent]
+    [ensureRoomExists]
   );
 
   const setActiveSetlist = useCallback(
     (setlistId: string, pushFirstSong = false) => {
-      setRoomState((prev) => {
-        const sl = prev.setlists.find((item) => item.id === setlistId);
-        const firstSongId =
-          pushFirstSong && sl?.items[0]?.songId ? sl.items[0].songId : prev.liveSongId;
-        return {
-          ...prev,
-          activeSetlistId: setlistId,
+      const cleanSetlistId = sanitizeId(setlistId, 80);
+      const sl = roomStateRef.current.setlists.find((item) => item.id === cleanSetlistId);
+      const firstSongId =
+        pushFirstSong && sl?.items[0]?.songId
+          ? sanitizeId(sl.items[0].songId, 80)
+          : sanitizeId(roomStateRef.current.liveSongId, 80);
+      const nextStanza = pushFirstSong ? 0 : roomStateRef.current.liveStanzaIndex;
+
+      setRoomState((prev) => ({
+        ...prev,
+        activeSetlistId: cleanSetlistId,
+        liveSongId: firstSongId,
+        liveStanzaIndex: nextStanza,
+        updatedAt: new Date().toISOString(),
+      }));
+
+      void (async () => {
+        const roomCode = roomStateRef.current.roomCode;
+        const ready = await ensureRoomExists({
+          activeSetlistId: cleanSetlistId,
           liveSongId: firstSongId,
-          liveStanzaIndex: pushFirstSong ? 0 : prev.liveStanzaIndex,
-          updatedAt: new Date().toISOString(),
-        };
-      });
-      sendSocketEvent({
-        type: 'director:set_active_setlist',
-        payload: { activeSetlistId: setlistId, pushFirstSong },
-      });
+          liveStanzaIndex: nextStanza,
+        });
+        if (!ready) return;
+        const roomPath = `rooms/${roomCode}`;
+        try {
+          await updateDoc(doc(db, 'rooms', roomCode), {
+            activeSetlistId: cleanSetlistId,
+            liveSongId: firstSongId,
+            liveStanzaIndex: nextStanza,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, roomPath);
+        }
+      })();
     },
-    [sendSocketEvent]
+    [ensureRoomExists]
   );
 
   const saveSetlist = useCallback(
     (setlist: Setlist) => {
+      const cleanId = sanitizeId(setlist.id, 80);
+      const cleanSetlist: Setlist = {
+        id: cleanId,
+        name: setlist.name.trim().slice(0, 100) || 'Mass Setlist',
+        occasion: (setlist.occasion || '').trim().slice(0, 100),
+        updatedAt: new Date().toISOString(),
+        items: setlist.items.slice(0, 40).map((item, idx) => ({
+          id: sanitizeId(item.id || `${cleanId}-i-${idx}`, 64),
+          songId: sanitizeId(item.songId, 80),
+          partLabel: (item.partLabel || 'Hymn').trim().slice(0, 40),
+          ...(item.notes ? { notes: item.notes.trim().slice(0, 140) } : {}),
+        })),
+      };
+
       setRoomState((prev) => {
-        const exists = prev.setlists.some((s) => s.id === setlist.id);
+        const exists = prev.setlists.some((s) => s.id === cleanSetlist.id);
         return {
           ...prev,
           setlists: exists
-            ? prev.setlists.map((s) => (s.id === setlist.id ? setlist : s))
-            : [...prev.setlists, setlist],
+            ? prev.setlists.map((s) => (s.id === cleanSetlist.id ? cleanSetlist : s))
+            : [...prev.setlists, cleanSetlist],
           updatedAt: new Date().toISOString(),
         };
       });
-      sendSocketEvent({ type: 'setlist:save', payload: { setlist } });
+
+      void (async () => {
+        const roomCode = roomStateRef.current.roomCode;
+        const ready = await ensureRoomExists();
+        if (!ready) return;
+        const path = `rooms/${roomCode}/setlists/${cleanId}`;
+        try {
+          await setDoc(doc(db, 'rooms', roomCode, 'setlists', cleanId), {
+            id: cleanId,
+            roomCode,
+            name: cleanSetlist.name,
+            occasion: cleanSetlist.occasion,
+            items: cleanSetlist.items,
+            deleted: false,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (error) {
+          handleFirestoreError(error, OperationType.WRITE, path);
+        }
+      })();
     },
-    [sendSocketEvent]
+    [ensureRoomExists]
   );
 
   const deleteSetlist = useCallback(
     (setlistId: string) => {
-      setRoomState((prev) => {
-        if (prev.setlists.length <= 1) return prev;
-        const remaining = prev.setlists.filter((s) => s.id !== setlistId);
-        return {
-          ...prev,
-          setlists: remaining,
-          activeSetlistId:
-            prev.activeSetlistId === setlistId ? remaining[0].id : prev.activeSetlistId,
-          updatedAt: new Date().toISOString(),
-        };
-      });
-      sendSocketEvent({ type: 'setlist:delete', payload: { setlistId } });
+      const cleanId = sanitizeId(setlistId, 80);
+      const current = roomStateRef.current;
+      if (current.setlists.length <= 1) return;
+      const target = current.setlists.find((s) => s.id === cleanId);
+      const remaining = current.setlists.filter((s) => s.id !== cleanId);
+      const nextActive =
+        current.activeSetlistId === cleanId ? remaining[0].id : current.activeSetlistId;
+
+      setRoomState((prev) => ({
+        ...prev,
+        setlists: remaining,
+        activeSetlistId: nextActive,
+        updatedAt: new Date().toISOString(),
+      }));
+
+      void (async () => {
+        const roomCode = roomStateRef.current.roomCode;
+        const ready = await ensureRoomExists();
+        if (!ready) return;
+        const isDefault = DEFAULT_SETLISTS.some((s) => s.id === cleanId);
+        const path = `rooms/${roomCode}/setlists/${cleanId}`;
+        try {
+          if (isDefault) {
+            await setDoc(doc(db, 'rooms', roomCode, 'setlists', cleanId), {
+              id: cleanId,
+              roomCode,
+              name: target?.name || 'Removed Setlist',
+              occasion: target?.occasion || '',
+              items: [],
+              deleted: true,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            await deleteDoc(doc(db, 'rooms', roomCode, 'setlists', cleanId));
+          }
+          if (current.activeSetlistId === cleanId) {
+            await updateDoc(doc(db, 'rooms', roomCode), {
+              activeSetlistId: nextActive,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } catch (error) {
+          handleFirestoreError(error, OperationType.DELETE, path);
+        }
+      })();
     },
-    [sendSocketEvent]
+    [ensureRoomExists]
   );
 
   const saveSong = useCallback(
     (song: Song) => {
+      const cleanId = sanitizeId(song.id, 80);
+      const cleanSong: Song = {
+        id: cleanId,
+        title: song.title.trim().slice(0, 120) || 'Untitled Hymn',
+        category: song.category,
+        pdfPage: song.pdfPage,
+        keySignature: song.keySignature?.trim().slice(0, 32) || undefined,
+        tempoNote: song.tempoNote?.trim().slice(0, 80) || undefined,
+        stanzas: song.stanzas.slice(0, 30).map((st, idx) => ({
+          id: sanitizeId(st.id || `${cleanId}-st-${idx + 1}`, 64),
+          ...(st.label ? { label: st.label.trim().slice(0, 40) } : {}),
+          isRefrain: Boolean(st.isRefrain),
+          isDescant: Boolean(st.isDescant),
+          lines: st.lines.map((l) => l.trim()).filter(Boolean).slice(0, 20),
+        })),
+      };
+
       setRoomState((prev) => {
-        const exists = prev.songs.some((s) => s.id === song.id);
+        const exists = prev.songs.some((s) => s.id === cleanSong.id);
         return {
           ...prev,
           songs: exists
-            ? prev.songs.map((s) => (s.id === song.id ? song : s))
-            : [...prev.songs, song],
+            ? prev.songs.map((s) => (s.id === cleanSong.id ? cleanSong : s))
+            : [...prev.songs, cleanSong],
           updatedAt: new Date().toISOString(),
         };
       });
-      sendSocketEvent({ type: 'song:save', payload: { song } });
+
+      void (async () => {
+        const roomCode = roomStateRef.current.roomCode;
+        const ready = await ensureRoomExists();
+        if (!ready) return;
+        const path = `rooms/${roomCode}/songs/${cleanId}`;
+        try {
+          await setDoc(doc(db, 'rooms', roomCode, 'songs', cleanId), {
+            id: cleanId,
+            roomCode,
+            title: cleanSong.title,
+            category: cleanSong.category,
+            pdfPage: typeof cleanSong.pdfPage === 'number' ? Math.max(0, Math.min(500, cleanSong.pdfPage)) : 0,
+            keySignature: cleanSong.keySignature || '',
+            tempoNote: cleanSong.tempoNote || '',
+            stanzas: cleanSong.stanzas,
+            deleted: false,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (error) {
+          handleFirestoreError(error, OperationType.WRITE, path);
+        }
+      })();
     },
-    [sendSocketEvent]
+    [ensureRoomExists]
   );
 
   const deleteSong = useCallback(
     (songId: string) => {
-      setRoomState((prev) => {
-        if (prev.songs.length <= 1) return prev;
-        const remaining = prev.songs.filter((s) => s.id !== songId);
-        return {
-          ...prev,
-          songs: remaining,
-          setlists: prev.setlists.map((sl) => ({
-            ...sl,
-            items: sl.items.filter((i) => i.songId !== songId),
-          })),
-          liveSongId: prev.liveSongId === songId ? remaining[0].id : prev.liveSongId,
-          liveStanzaIndex: prev.liveSongId === songId ? 0 : prev.liveStanzaIndex,
-          updatedAt: new Date().toISOString(),
-        };
-      });
-      sendSocketEvent({ type: 'song:delete', payload: { songId } });
-    },
-    [sendSocketEvent]
-  );
+      const cleanId = sanitizeId(songId, 80);
+      const current = roomStateRef.current;
+      if (current.songs.length <= 1) return;
+      const target = current.songs.find((s) => s.id === cleanId);
+      const remaining = current.songs.filter((s) => s.id !== cleanId);
+      const nextLiveId = current.liveSongId === cleanId ? remaining[0].id : current.liveSongId;
 
-  const verifyDirectorPin = useCallback(
-    async (pin: string): Promise<boolean> => {
-      try {
-        const res = await fetch(
-          `/api/rooms/${encodeURIComponent(identity.roomCode)}/pin`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'verify', pin }),
-          }
-        );
-        if (!res.ok) return false;
-        const data = (await res.json()) as { verified?: boolean };
-        return Boolean(data.verified);
-      } catch {
-        return false;
-      }
-    },
-    [identity.roomCode]
-  );
+      setRoomState((prev) => ({
+        ...prev,
+        songs: remaining,
+        liveSongId: nextLiveId,
+        liveStanzaIndex: prev.liveSongId === cleanId ? 0 : prev.liveStanzaIndex,
+        updatedAt: new Date().toISOString(),
+      }));
 
-  const configureDirectorPin = useCallback(
-    async (action: 'set' | 'clear', pin?: string, currentPin?: string): Promise<string | null> => {
-      try {
-        const res = await fetch(
-          `/api/rooms/${encodeURIComponent(identity.roomCode)}/pin`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action, pin, currentPin }),
+      void (async () => {
+        const roomCode = roomStateRef.current.roomCode;
+        const ready = await ensureRoomExists();
+        if (!ready) return;
+        const isDefault = DEFAULT_MASS_SONGS.some((s) => s.id === cleanId);
+        const path = `rooms/${roomCode}/songs/${cleanId}`;
+        try {
+          if (isDefault) {
+            await setDoc(doc(db, 'rooms', roomCode, 'songs', cleanId), {
+              id: cleanId,
+              roomCode,
+              title: target?.title || 'Removed Hymn',
+              category: target?.category || 'Communion',
+              pdfPage: 0,
+              keySignature: '',
+              tempoNote: '',
+              stanzas: [{ id: 'removed', lines: ['Removed'] }],
+              deleted: true,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            await deleteDoc(doc(db, 'rooms', roomCode, 'songs', cleanId));
           }
-        );
-        const data = (await res.json()) as { error?: string };
-        if (!res.ok) {
-          return data.error || 'Unable to update Director PIN.';
+          if (current.liveSongId === cleanId) {
+            await updateDoc(doc(db, 'rooms', roomCode), {
+              liveSongId: nextLiveId,
+              liveStanzaIndex: 0,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } catch (error) {
+          handleFirestoreError(error, OperationType.DELETE, path);
         }
-        return null;
-      } catch {
-        return 'Offline — connect to the sanctuary network to update the Director PIN.';
-      }
+      })();
     },
-    [identity.roomCode]
+    [ensureRoomExists]
   );
+
+  const refreshOfflineCache = useCallback(async (): Promise<boolean> => {
+    if (!navigator.onLine) return false;
+    const roomCode = roomStateRef.current.roomCode;
+    try {
+      await getDoc(doc(db, 'rooms', roomCode));
+      await getDocs(
+        query(
+          collection(db, 'rooms', roomCode, 'songs'),
+          where('roomCode', '==', roomCode),
+          limit(100)
+        )
+      );
+      await getDocs(
+        query(
+          collection(db, 'rooms', roomCode, 'setlists'),
+          where('roomCode', '==', roomCode),
+          limit(50)
+        )
+      );
+      const cachedAt = saveCachedRoom(roomCode, roomStateRef.current);
+      setLastCachedAt(cachedAt);
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
 
   return {
     identity,
@@ -530,6 +1273,13 @@ export function useChoirSync() {
     isOnline,
     lastCachedAt,
     lastSyncEventId,
+    authReady,
+    authUser,
+    isAuthorizedDirector,
+    isRoomOwnerOrAdmin,
+    signInDirector,
+    signOutDirector,
+    lockThisDevice,
     updateProfile,
     switchRoom,
     pushLiveSong,
@@ -541,7 +1291,7 @@ export function useChoirSync() {
     saveSong,
     deleteSong,
     refreshOfflineCache,
-    verifyDirectorPin,
+    unlockDirectorWithPin,
     configureDirectorPin,
   };
 }
